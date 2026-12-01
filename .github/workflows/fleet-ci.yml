@@ -1,0 +1,20 @@
+name: fleet-ci
+
+on: [push, pull_request]
+
+jobs:
+  fleet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install pytest
+      - name: Invariants
+        working-directory: warehouse_amr_fleet
+        run: PYTHONPATH=. python -m pytest tests -q
+      - name: Quick parallel sweep (checksums must match)
+        working-directory: warehouse_amr_fleet
+        run: PYTHONPATH=. python -m warehouse_amr_fleet.bench --quick --workers 2

@@ -21,6 +21,60 @@ ROS 2 Humble · Gazebo Classic · 差速底盘 · 一条命令起全栈。
 
 ---
 
+## Fleet traffic simulation (`warehouse_amr_fleet`)
+
+The ROS stack above answers "can one robot do the mission". This package answers the question a
+logistics operator actually asks: **how many orders per hour does a fleet of N robots move through
+these aisles, and where does that stop scaling?**
+
+Kinematic on purpose: traffic, not wheel slip, is the limit at warehouse scale.
+
+- **Layout**: shelf blocks with one-way racetrack aisles (right along even rows, down at the right
+  wall, left along odd rows, up at the left). Head-on meetings are impossible by construction.
+- **Occupancy**: a robot occupies the cell it is heading into, and occupancy moves with the robot in
+  the same instruction — freeing a cell while its owner still stands there is a teleport, and the
+  first version of this module did exactly that (23–8 000 "collisions" per run).
+- **Determinism**: robots are served in id order and every parameter derives from one seed, so a
+  scenario is reproducible from its seed alone.
+- **Speed spread**: each robot gets a 0.8–1.2× speed multiplier, which is what makes platoons and
+  waiting appear at all.
+
+### Throughput (300 s simulated, mean of 6 seeds)
+
+| robots | orders/run | orders/hour | mean wait per order (s) | collisions |
+| --- | --- | --- | --- | --- |
+| 2 | 8.0 | 96 | 4.6 | 0 |
+| 4 | 13.8 | 166 | 7.7 | 0 |
+| 8 | 29.3 | 352 | 7.5 | 0 |
+| 12 | 44.7 | 536 | 8.1 | 0 |
+| 16 | 60.8 | 730 | 8.4 | 0 |
+
+Eight times the robots buys 7.6× the throughput, and the gap shows up as waiting rather than as
+collisions — which is what a traffic model is supposed to produce.
+
+### Parallel sweep: the same lesson as the MuJoCo benchmark
+
+30 scenarios (5 fleet sizes × 6 seeds), run serially and then over 12 worker processes:
+
+| simulated seconds per scenario | serial | 12 processes | speedup | checksum |
+| --- | --- | --- | --- | --- |
+| 300 s | 1.49 s | 0.48 s | **3.08×** | identical |
+| 900 s | 10.84 s | 1.03 s | **10.56×** | identical |
+
+Short scenarios are dominated by process start-up and pickling; make each task three times longer and
+the same code reaches 10.6× on 12 cores. The checksum is printed on both sides so a parallel run that
+drops or reorders work fails loudly instead of averaging itself away.
+
+```bash
+cd warehouse_amr_fleet
+PYTHONPATH=. python -m pytest tests -q                              # 8 invariants, ~0.6 s
+PYTHONPATH=. python -m warehouse_amr_fleet.bench --robots 2,4,8,12,16 --seeds 6 --seconds 300 \
+    --workers 12 --out results/fleet.csv
+```
+
+**Boundary**: no rigid-body physics and no ROS runtime — this is a traffic and throughput model. The
+Gazebo/Nav2 stack above is what validates a single robot; this package is what validates a fleet plan.
+
 ## 结果一览 / At a glance
 
 | 项 | 现在 |
