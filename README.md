@@ -22,6 +22,8 @@ ROS 2 Humble · Gazebo Classic · 差速底盘 · 一条命令起全栈。
 ---
 
 > **课题说明**：本项目按"场景 → 相关工作 → 方法 → 实验 → 局限 → 复现"的结构整理，见 [docs/PROJECT_BRIEF_fleet.md](docs/PROJECT_BRIEF_fleet.md)。
+>
+> 平台设计（资产 / 场景 / 视觉 / 并行评测五层）与验收标准见 [docs/REQUIREMENTS_platform.md](docs/REQUIREMENTS_platform.md)，场景前提与需求见 [docs/REQUIREMENTS_fleet.md](docs/REQUIREMENTS_fleet.md)。
 
 ## Fleet traffic simulation (`warehouse_amr_fleet`)
 
