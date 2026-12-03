@@ -42,6 +42,23 @@ because every engine loads those files happily and then simulates nonsense.
 renders at 29.3 fps. Scene complexity, not resolution, sets the budget — which is why a rendering
 number is only usable with the scene named next to it.
 
+### Domain randomisation, measured
+
+Scenes are generated from one `SceneSpec` + seed (byte-identical MJCF for the same seed), with four
+randomisation axes: light intensity, colour temperature, camera jitter, material hue mixing.
+
+| level | recall | mean pixel error |
+| --- | --- | --- |
+| L0 (none) | 100% | 1.4 px |
+| L1 (light) | 100% | 1.3 px |
+| L2 (+colour temp, mild material) | 100% | 1.4 px |
+| L3 (+camera jitter) | 90% | 1.9 px |
+| L4 (strong material mixing) | **68%** | 1.4 px |
+
+Lighting and colour temperature do **nothing** to a hue-based detector; hue mixing does. And the
+failure is *missed detections*, not biased ones — a distinction that decides whether a policy grabs
+nothing or grabs slightly wrong. Full report: [docs/VISION_REPORT.md](docs/VISION_REPORT.md).
+
 See [docs/PLATFORM_REPORT.md](docs/PLATFORM_REPORT.md) for the full report and the updated
 acceptance matrix against [docs/REQUIREMENTS_platform.md](docs/REQUIREMENTS_platform.md).
 
