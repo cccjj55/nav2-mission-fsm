@@ -59,6 +59,22 @@ Lighting and colour temperature do **nothing** to a hue-based detector; hue mixi
 failure is *missed detections*, not biased ones — a distinction that decides whether a policy grabs
 nothing or grabs slightly wrong. Full report: [docs/VISION_REPORT.md](docs/VISION_REPORT.md).
 
+### Pick task: randomisation is easy, occlusion is not
+
+UR5e + suction cup, 6D damped-least-squares IK, joint speed clamped to 2.5 rad/s (without the clamp
+the IK "teleports" the arm and cycle time becomes fiction — it measured 0.35 s before the clamp).
+
+| condition | success | cycle | IK residual |
+| --- | --- | --- | --- |
+| L0–L4: position ±5 cm, yaw ±28°, size ±5 mm, light ±40% | **8/8 at every level** | 1.31–1.34 s | 3.5–4.9 mm |
+| L5: shelf roof 5 cm above the pick zone, top-down approach | **3/6** | 4.14 s | 51.1 mm |
+| L5 + naive side approach (no reachability check) | **0/6** | 6.00 s | 317.4 mm |
+
+Workspace jitter does nothing to a 0.85 m arm — which is exactly why "we randomised the domain" is a
+weak claim on an easy task. Occlusion is what breaks the pick. And the side approach I added as a fix
+made it *worse*: it ignored orientation reachability. That failure is documented rather than deleted.
+Full report: [docs/GRASP_REPORT.md](docs/GRASP_REPORT.md).
+
 See [docs/PLATFORM_REPORT.md](docs/PLATFORM_REPORT.md) for the full report and the updated
 acceptance matrix against [docs/REQUIREMENTS_platform.md](docs/REQUIREMENTS_platform.md).
 
