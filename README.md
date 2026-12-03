@@ -25,6 +25,33 @@ ROS 2 Humble · Gazebo Classic · 差速底盘 · 一条命令起全栈。
 >
 > 平台设计（资产 / 场景 / 视觉 / 并行评测五层）与验收标准见 [docs/REQUIREMENTS_platform.md](docs/REQUIREMENTS_platform.md)，场景前提与需求见 [docs/REQUIREMENTS_fleet.md](docs/REQUIREMENTS_fleet.md)。
 
+## Simulation platform tooling (`warehouse_amr_platform`)
+
+Two utilities that sit under every scenario, plus the acceptance report for both:
+
+| tool | what it answers | measured |
+| --- | --- | --- |
+| `asset_check` | will this robot description silently break physics? | UR5e: 7/7 bodies clean, 20 meshes resolved, inertia positive-definite + triangle inequality |
+| `render_probe` | how fast can we render, and is the depth buffer honest? | **29.3 fps @ 640×480** on the UR5e scene (34.1 ms/frame); plane depth error **0.000** |
+
+The counter-example matters as much as the pass: a `mass = 0`, a `diaginertia` with a negative
+principal moment, a triangle-inequality violation and a missing mesh are all caught by unit tests —
+because every engine loads those files happily and then simulates nonsense.
+
+**The 8× warning**: a flat cube scene renders at 236 fps on the same machine while the UR5e scene
+renders at 29.3 fps. Scene complexity, not resolution, sets the budget — which is why a rendering
+number is only usable with the scene named next to it.
+
+See [docs/PLATFORM_REPORT.md](docs/PLATFORM_REPORT.md) for the full report and the updated
+acceptance matrix against [docs/REQUIREMENTS_platform.md](docs/REQUIREMENTS_platform.md).
+
+```bash
+cd warehouse_amr_platform
+PYTHONPATH=. python -m pytest tests -q                                       # 9 checks
+PYTHONPATH=. python -m warehouse_amr_platform.asset_check model.xml out.json
+PYTHONPATH=. python -m warehouse_amr_platform.render_probe scene.xml 640 480 30 out_prefix
+```
+
 ## Fleet traffic simulation (`warehouse_amr_fleet`)
 
 The ROS stack above answers "can one robot do the mission". This package answers the question a
