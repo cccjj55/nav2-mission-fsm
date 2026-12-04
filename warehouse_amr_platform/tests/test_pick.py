@@ -43,12 +43,19 @@ def test_workspace_jitter_is_not_the_hard_part():
 
 
 @needs_asset
-def test_planner_refuses_the_fully_covered_scene():
-    """L5's roof spans the whole pick zone, so every approach is blocked and 'refuse' is correct."""
-    rows = [pick_task.run_pick(pick_task.PickSpec(seed=s, level=5, side_approach=True))
+def test_planner_rejects_the_straight_down_approach_under_a_shelf():
+    """With a collider on the tool, the top-down axis is blocked by the overhang: the log must say so."""
+    r = pick_task.run_pick(pick_task.PickSpec(seed=0, level=5, side_approach=True))
+    log = r['plan']['log']
+    assert any(entry[0] == 'top-down' and entry[1] == 'blocked' for entry in log), log
+
+
+@needs_asset
+def test_tool_collider_makes_the_fixed_strategy_fail():
+    """Before the cup had a collider the arm passed through the shelf and 'succeeded' 2/4 times."""
+    rows = [pick_task.run_pick(pick_task.PickSpec(seed=s, level=5, side_approach=False))
             for s in range(2)]
-    assert all(r['plan']['label'] == 'none' for r in rows), rows
-    assert all(any(entry[1] == 'blocked' for entry in r['plan']['log']) for r in rows)
+    assert sum(r['success'] for r in rows) == 0, rows
 
 
 @needs_asset

@@ -69,11 +69,16 @@ the IK "teleports" the arm and cycle time becomes fiction — it measured 0.35 s
 | L0–L4: position ±5 cm, yaw ±28°, size ±5 mm, light ±40% | **8/8 at every level** | 1.31–1.34 s | 3.5–4.9 mm |
 | L5: shelf roof 5 cm above the pick zone, top-down approach | **3/6** | 4.14 s | 51.1 mm |
 | L5 + naive side approach (no reachability check) | **0/6** | 6.00 s | 317.4 mm |
+| L5 with a collider on the tool, fixed top-down | **0/4** | 2.74 s | — (shelf blocks the cup) |
+| L5 with collider + reachability planner | **0/4** | 6.93 s | picks `left-30`, then the cup scrapes the shelf |
 
 Workspace jitter does nothing to a 0.85 m arm — which is exactly why "we randomised the domain" is a
 weak claim on an easy task. Occlusion is what breaks the pick. And the side approach I added as a fix
 made it *worse*: it ignored orientation reachability. That failure is documented rather than deleted.
-Full report: [docs/GRASP_REPORT.md](docs/GRASP_REPORT.md).
+With a real collider on the cup, the earlier 2/4 "successes" under the shelf disappeared — they were
+the arm passing through geometry. And the planner that fixes reachability still fails, because
+**endpoint IK feasibility is not path feasibility**: the missing piece is collision-checked path
+planning. Full report: [docs/GRASP_REPORT.md](docs/GRASP_REPORT.md).
 
 See [docs/PLATFORM_REPORT.md](docs/PLATFORM_REPORT.md) for the full report and the updated
 acceptance matrix against [docs/REQUIREMENTS_platform.md](docs/REQUIREMENTS_platform.md).

@@ -37,6 +37,17 @@ def configure(ur5e_path: str) -> None:
     mesh_dir = os.path.join(base, m.group(1)) if m else base
     mesh_fwd = os.path.abspath(mesh_dir).replace('\\', '/')
     text = re.sub(r'meshdir="[^"]*"', lambda _m: f'meshdir="{mesh_fwd}"', text, count=1)
+    # a suction cup that exists physically: without a collider the arm passes through shelves and
+    # every "success" under occlusion is a modelling artefact (measured: 2/4 such successes)
+    cup = ('<geom name="cup" type="cylinder" size="0.028 0.012" pos="0 0.1 0" '
+           'rgba="0.15 0.15 0.15 1" mass="0.05" contype="1" conaffinity="1"/>')
+    if 'name="cup"' not in text:
+        text = text.replace('<body name="wrist_3_link" pos="0 0 0.1">',
+                            '<body name="wrist_3_link" pos="0 0 0.1">' + cup, 1)
+        if 'name="cup"' not in text:   # fallback: first wrist_3_link body tag found
+            m = re.search(r'<body name="wrist_3_link"[^>]*>', text)
+            if m:
+                text = text[:m.end()] + cup + text[m.end():]
     cached = os.path.join(base, '_ur5e_abs_meshdir.xml')
     io.open(cached, 'w', encoding='utf-8').write(text)
     UR5E_XML = cached.replace('\\', '/')
@@ -75,9 +86,13 @@ def _scene_xml(spec: PickSpec, rng) -> tuple[str, dict]:
     half = size
     roof_geom = ''
     if axes.get('roof'):
+        # overhang: covers the box from the -x side and reaches just past its centre.
+        # A full cover makes the scene infeasible (measured: every approach blocked), which tests
+        # the refusal path but not the planner's ability to choose.
         roof_z = 0.02 + 2 * half + 0.05
-        roof_geom = (f'<geom name="shelf_roof" type="box" size="0.14 0.14 0.008" '
-                     f'pos="{bx:.4f} {by:.4f} {roof_z:.4f}" rgba="0.35 0.35 0.35 1"/>')
+        roof_cx = bx - 0.09
+        roof_geom = (f'<geom name="shelf_roof" type="box" size="0.10 0.12 0.008" '
+                     f'pos="{roof_cx:.4f} {by:.4f} {roof_z:.4f}" rgba="0.35 0.35 0.35 1"/>')
     xml = f"""<mujoco>
   <include file="{UR5E_XML}"/>
   <option timestep="0.002"/>
@@ -142,6 +157,8 @@ def plan_approach(model, data, site_id, box_center, size, arm_dofs, arm_qpos,
             ('left-30', [-0.5, 0.0, -1.0]),
             ('right-30', [0.0, 0.5, -1.0]),
             ('front-55', [0.82, 0.0, -0.57]),
+            ('right-mid', [1.0, 0.0, -0.7]),
+            ('right-flat', [1.0, 0.0, -0.35]),
         ]
 
     log = []
