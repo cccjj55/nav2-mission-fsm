@@ -43,6 +43,15 @@ def test_workspace_jitter_is_not_the_hard_part():
 
 
 @needs_asset
+def test_planner_refuses_the_fully_covered_scene():
+    """L5's roof spans the whole pick zone, so every approach is blocked and 'refuse' is correct."""
+    rows = [pick_task.run_pick(pick_task.PickSpec(seed=s, level=5, side_approach=True))
+            for s in range(2)]
+    assert all(r['plan']['label'] == 'none' for r in rows), rows
+    assert all(any(entry[1] == 'blocked' for entry in r['plan']['log']) for r in rows)
+
+
+@needs_asset
 def test_cycle_time_is_physically_plausible():
     """Joint speed is clamped to 2.5 rad/s; a pick-and-lift must take more than a few hundred ms."""
     r = pick_task.run_pick(pick_task.PickSpec(seed=0, level=0))

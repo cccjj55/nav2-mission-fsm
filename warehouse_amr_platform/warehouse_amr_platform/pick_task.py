@@ -99,6 +99,87 @@ def _scene_xml(spec: PickSpec, rng) -> tuple[str, dict]:
     return xml, meta
 
 
+
+def _unit(v):
+    arr = np.asarray(v, dtype=float)
+    return arr / (np.linalg.norm(arr) + 1e-12)
+
+
+def _rot_from_dir(direction: np.ndarray) -> np.ndarray:
+    """Cup frame whose z axis points along the approach direction.
+
+    Must agree with the fixed top-down matrix used before planning existed (diag(1, -1, -1)),
+    otherwise the planner picks a frame the arm cannot reach and every level fails.
+    """
+    d = _unit(direction)
+    z = d
+    up = np.array([0.0, 1.0, 0.0]) if abs(float(z[2])) > 0.95 else np.array([0.0, 0.0, 1.0])
+    x = np.cross(up, z)
+    x = x / (np.linalg.norm(x) + 1e-12)
+    y = np.cross(z, x)
+    return np.column_stack([x, y, z])
+
+
+def plan_approach(model, data, site_id, box_center, size, arm_dofs, arm_qpos,
+                  candidates=None, exclude_body=-1) -> dict:
+    """Pick an approach the arm can actually execute.
+
+    Two filters, in order:
+      1. ray cast from the approach point toward the box - a shelf roof kills that direction
+      2. IK feasibility from the *current* joint state - a direction can be geometrically clear and
+         still be unreachable with the cup held level (this is what made the naive side approach
+         fail with a 317 mm residual in v1)
+
+    Returns the first candidate passing both, plus a diagnostic log of every candidate.
+    """
+    import mujoco
+
+    top = np.array(box_center, dtype=float) + np.array([0.0, 0.0, size])
+    if candidates is None:
+        candidates = [
+            ('top-down', [0.0, 0.0, -1.0]),
+            ('front-30', [0.5, 0.0, -1.0]),
+            ('left-30', [-0.5, 0.0, -1.0]),
+            ('right-30', [0.0, 0.5, -1.0]),
+            ('front-55', [0.82, 0.0, -0.57]),
+        ]
+
+    log = []
+    for label, raw_dir in candidates:
+        direction = _unit(raw_dir)
+        approach = top - direction * 0.12
+        geomid = np.array([-1], dtype=np.int32)
+        # exclude the target box: hitting it is the goal, not an obstruction
+        dist = mujoco.mj_ray(model, data, approach, direction, None, 1, exclude_body, geomid)
+        if dist >= 0 and dist < 0.10:
+            log.append((label, 'blocked', round(float(dist), 4)))
+            continue
+
+        rot = _rot_from_dir(direction)
+        probe = mujoco.MjData(model)
+        probe.qpos[:] = data.qpos
+        mujoco.mj_forward(model, probe)
+        residual = 1e9
+        for _ in range(400):
+            dq, residual = _ik_step(model, probe, site_id, approach, rot, arm_dofs)
+            for k in range(len(arm_dofs)):
+                q = probe.qpos[arm_qpos[k]] + float(np.clip(dq[k], -0.01, 0.01))
+                lo, hi = model.jnt_range[int(np.where(model.jnt_qposadr == arm_qpos[k])[0][0])]
+                probe.qpos[arm_qpos[k]] = float(np.clip(q, lo, hi))
+            mujoco.mj_forward(model, probe)
+            if residual < 0.004:
+                break
+
+        feasible = residual < 0.01
+        log.append((label, 'feasible' if feasible else 'ik-fail', round(float(residual), 4)))
+        if feasible:
+            return {'label': label, 'direction': direction, 'approach': approach,
+                    'rotation': rot, 'residual': float(residual), 'log': log}
+
+    return {'label': 'none', 'direction': None, 'approach': None, 'rotation': None,
+            'residual': None, 'log': log}
+
+
 def _pose_err(model, data, site_id: int, target_pos: np.ndarray, target_mat: np.ndarray):
     import mujoco
 
@@ -159,10 +240,11 @@ def run_pick(spec: PickSpec, max_steps: int = 4000) -> dict:
     vmax = 2.5
     max_dq = vmax * model.opt.timestep
 
-    def drive_to(pos, steps_budget=3000, tol=0.008):
+    def drive_to(pos, steps_budget=3000, tol=0.008, rot=None):
         nonlocal steps, ik_res
+        target = target_mat if rot is None else rot
         for _ in range(steps_budget):
-            dq, err = _ik_step(model, data, site_id, pos, target_mat, arm_dofs)
+            dq, err = _ik_step(model, data, site_id, pos, target, arm_dofs)
             ik_res = err
             for k, dof in enumerate(arm_dofs):
                 q = data.qpos[arm_qpos[k]] + float(np.clip(dq[k], -max_dq, max_dq))
@@ -175,13 +257,22 @@ def run_pick(spec: PickSpec, max_steps: int = 4000) -> dict:
                 return True
         return False
 
-    if meta.get('roof') and spec.side_approach:
-        side = box_center + np.array([-0.13, 0, 0.015])
-        phase = 'side'
-        ok = drive_to(side, tol=0.01)
-        if ok:
-            phase = 'descend'
-            ok = drive_to(contact, tol=0.006)
+    plan = {'label': 'fixed'}
+    if spec.side_approach:
+        box_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'box')
+        plan = plan_approach(model, data, site_id, box_center, meta['size'], arm_dofs, arm_qpos,
+                             exclude_body=box_body)
+        if plan['approach'] is None:
+            ok = False
+        else:
+            rot = plan['rotation']
+            phase = 'approach:' + plan['label']
+            ok = drive_to(plan['approach'], tol=0.01, rot=rot)
+            if ok:
+                phase = 'descend'
+                contact2 = np.array(box_center) + np.array([0, 0, meta['size'] + 0.004]) \
+                    - plan['direction'] * 0.004
+                ok = drive_to(contact2, tol=0.006, rot=rot)
     else:
         ok = drive_to(approach)
         if ok:
@@ -217,6 +308,9 @@ def run_pick(spec: PickSpec, max_steps: int = 4000) -> dict:
         'steps': steps, 'sim_seconds': round(steps * model.opt.timestep, 3),
         'lift_m': round(box_z - meta['box_pos'][2], 4),
         'ik_residual_m': None if ik_res is None else round(ik_res, 4),
+        'plan': {'label': plan.get('label'),
+                 'residual': None if plan.get('residual') is None else round(float(plan['residual']), 4),
+                 'log': plan.get('log', [])[:6]},
         'meta': meta,
     }
 
