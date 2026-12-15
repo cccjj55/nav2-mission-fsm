@@ -1,95 +1,84 @@
-# Benchmark 口径与复现
+# Nav2 benchmark protocol
 
-> 原则：**README 里的每个数字，都必须能由本仓库的脚本重新跑出来。**
-> 跑不出来的数字，写进 README 就是给面试官递刀。
+The [goal benchmark](../warehouse_amr_mission/warehouse_amr_mission/bench_goals.py) sends one `NavigateToPose` request per trial. It records the interval from dispatch to completion or timeout. Only `STATUS_SUCCEEDED` counts as success. No navigation or physical-robot benchmark results are currently committed.
 
-## 三档度量
+| Level | Coverage | Execution |
+| --- | --- | --- |
+| L1 · Unit tests | Mission transitions, retries, timeouts, callbacks and metrics | `make unit` without ROS or Gazebo |
+| L2 · Simulation | Navigation success rate and duration | `make bench` against a running Gazebo and Nav2 instance. Allow roughly 5–15 minutes, depending on the simulator rate and failures. |
+| L3 · Hardware | The same navigation protocol with a physical chassis and LiDAR | Planned. Duration depends on the site. |
 
-| 档位 | 内容 | 命令 | 是否需要 Gazebo | 耗时 |
-| --- | --- | --- | --- | --- |
-| L1 单元测试 | 状态机迁移、重试预算、超时、指标聚合 | `make unit` | 否 | ~0.2 s |
-| L2 仿真基准 | 随机目标端到端导航成功率 / 耗时 | `make bench` | 是 | ~5-15 min |
-| L3 硬件基准 | 同 L2，但真实底盘 + 真实 LiDAR | 手动 | 否 | 取决场地 |
+The [ROS workflow](../.github/workflows/ci.yml) runs L1, validates YAML, builds packages and parses launch arguments. A manual workflow dispatch runs those same checks. The Gazebo benchmark runs separately.
 
-CI 只跑 L1（稳定、零依赖）。L2 需要 Gazebo，放在 `workflow_dispatch` 里按需跑。
+## Run L2
 
-## L2：怎么跑
+Follow the [workspace setup](../README.md) first. Source the workspace in both terminals. Launch one robot in the first terminal.
 
 ```bash
-# 终端 1：无 GUI 全栈
+source ~/ros2_ws/install/setup.bash
 ros2 launch warehouse_amr_description bringup_sim.launch.py gui:=false rviz:=false
+```
 
-# 终端 2：25 个随机目标
+After Nav2 activates, run the benchmark from the repository root in the second terminal. Keep the mission demo stopped so only the benchmark dispatches goals.
+
+```bash
+source ~/ros2_ws/install/setup.bash
 ros2 run warehouse_amr_mission bench_goals --ros-args \
     -p n_goals:=25 \
     -p seed:=7 \
     -p goal_timeout_s:=60.0 \
     -p out_json:=docs/benchmarks/latest.json
+```
 
-# 终端 3：把结果刷进 README
+The node defaults to 20 goals. Both the command above and `make bench` request 25. Seed 7 draws poses uniformly from the configured rectangle in the map frame. The sampler does not check the occupancy map. The default completion threshold is `success_threshold:=0.9`. A completed run exits with code 0 at or above that rate and 1 below it.
+
+After reviewing the run and recording its metadata, refresh the [README](../README.md) from the repository root.
+
+```bash
 python3 scripts/render_bench_table.py docs/benchmarks/latest.json
 ```
 
-`bench_goals` 的退出码：成功率 ≥ `success_threshold`（默认 0.9）为 0，否则 1。想让它当回归门禁就把它接进 CI。
+## Reporting and artifacts
 
-## 采数纪律（面试时会被追问的部分）
+The [metrics module](../warehouse_amr_mission/warehouse_amr_mission/metrics.py) writes `docs/benchmarks/latest.json` with three fields. The [table generator](../scripts/render_bench_table.py) reads `summary` and `meta` and replaces the marked benchmark block. Follow the [artifact policy](benchmarks/README.md) when committing results.
 
-1. **报 n**：25 个目标写 25，不要用"若干次"。
-2. **报分布不报最好**：给 P50/P95，不给"最快 3.2 s"。
-3. **报失败原因**：`nav_failed` / `goal_timeout` / `goal_rejected` 分开统计，混在一起等于掩盖问题。
-4. **固定随机种子**：`seed:=7`，别人才能复现同一组目标点。
-5. **记录环境**：commit sha、CPU、`/gazebo/performance_metrics` 的 real-time factor。仿真跑不到实时的机器上，耗时数据不可比。
-6. **区分仿真与硬件**：表里 `环境 environment` 一列必须写清楚。
+| Field | Contents |
+| --- | --- |
+| `meta` | The node sets `sim` and `goals`. Record the source revision (`git_sha`), timestamp, CPU, seed, timeout, clock setting and simulator real-time factor alongside the run. |
+| `summary` | `missions`, `succeeded`, `failed`, `success_rate`, mean, P50, P95 and maximum duration in seconds, mean navigation goals, total retries and `failure_reasons`. |
+| `rows` | One record per goal with `mission_id`, `outcome`, `duration_s`, `nav_goals`, `nav_failures`, `retries_used`, `started_at`, `ended_at` and `note`. Use `duration_s` directly. The goal runner leaves the absolute time fields at their defaults. |
 
-## 数据 schema
+Report all trials, including failures, with the sample count and duration percentiles. The goal runner records `goal_timeout`, `cancelled`, `goal_rejected` or `status_<code>` in the notes. Its rows have one goal and zero mission retries. The mission server logs multi-leg jobs separately and can report `nav_failed`.
 
-`docs/benchmarks/latest.json`：
+Durations use the node clock. Keep `use_sim_time` consistent between trials and record the real-time factor from `/gazebo/performance_metrics` when available. Label hardware and simulation results separately.
 
-```json
-{
-  "meta": {"sim": "gazebo classic / nav2 humble", "goals": 25, "git_sha": "…", "timestamp": "…"},
-  "summary": {
-    "missions": 25, "succeeded": 24, "failed": 1, "success_rate": 0.96,
-    "duration_mean_s": 18.4, "duration_p50_s": 17.1, "duration_p95_s": 33.8,
-    "nav_goals_mean": 1.0, "retries_total": 2,
-    "failure_reasons": {"goal_timeout": 1}
-  },
-  "rows": [{"mission_id": "goal_000", "outcome": "succeeded", "duration_s": 16.2, "...": "..."}]
-}
-```
+## Planned localization study
 
-`warehouse_amr_mission/metrics.py` 负责生成与聚合；`scripts/render_bench_table.py` 负责把
-`summary` 渲染成 README 里 `<!-- BENCH:START --> … <!-- BENCH:END -->` 之间的表格。
-
-## 扩展度量：定位误差（当前未实现，属于 v0.3）
-
-想要写"定位误差"，必须有真值。仿真里有真值，所以可以做：
+The [v0.3 study](ROADMAP.md) requires the robot's Gazebo pose and the AMCL estimate in a common frame. Select the correct model from `/gazebo/model_states` and time-align it with `/amcl_pose`. A shared simulation clock is essential. Reject pairs more than one frame apart.
 
 ```python
-# 伪代码：真值来自 /gazebo/model_states，估计值来自 /amcl_pose
+# Proposed subscriber setup and error calculation for aligned poses.
 self.create_subscription(ModelStates, '/gazebo/model_states', self.on_truth, 10)
 self.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.on_est, 10)
 
-def on_est(self, msg):
-    if self.truth is None:
-        return
-    dx = msg.pose.pose.position.x - self.truth.position.x
-    dy = msg.pose.pose.position.y - self.truth.position.y
-    self.errors.append(math.hypot(dx, dy))   # 采样后取 RMSE / P95，而不是取最小值
+def position_error(estimate, truth):
+    dx = estimate.pose.pose.position.x - truth.position.x
+    dy = estimate.pose.pose.position.y - truth.position.y
+    return math.hypot(dx, dy)
 ```
 
-注意事项：
-- 真值与估计值时间戳要对齐（同一 `use_sim_time` 时钟，差值 > 1 帧就丢弃）；
-- 报 **RMSE + P95**，不报"平均误差"（会被极端值掩盖）；
-- 静态定点（机器人不动）测出的误差不能代表动态跟踪误差，两种都要跑。
+Report sample count, RMSE, P50 and P95 separately for stationary and moving trials. The snippet illustrates the calculation. Timestamp alignment and acquisition are pending.
 
-## 硬件基准（L3）
+## Planned hardware protocol
 
-Jetson 上跑同一套 `bench_goals`，但需要：
+Use the same surveyed map for initial poses and goals. With the robot and sensors running, start asynchronous mapping, cover the test area and save the resulting map from another terminal.
 
-- 起点/目标点用同一张地图（用 `slam_launch.py` 建好的图）；
-- 场地地面平整度、光照不影响 LiDAR（结构光/ToF 除外）；
-- 记录 `ros2 topic hz /scan`、`ros2 topic hz /cmd_vel`，确认没有被串口或 CPU 限频拖慢；
-- 断电重启后重跑一次，确认成功率不是靠"运气好那次"。
+```bash
+ros2 launch warehouse_amr_description slam_launch.launch.py use_sim_time:=false
+```
 
-**没有 L3 数据时，README 就不要出现"已部署 Jetson 验证"这类表述。** 说"仿真验证 + 硬件集成进行中"更安全，也不会在面试里被一击致命。
+```bash
+ros2 run nav2_map_server map_saver_cli -f warehouse --ros-args -p use_sim_time:=false
+```
+
+On the target platform, record floor conditions, lighting and sensor type, including any structured-light or time-of-flight cameras. Measure `ros2 topic hz /scan` and `ros2 topic hz /cmd_vel` to identify serial or CPU bottlenecks. Repeat the run after a power cycle. The repository does not include a verified Jetson deployment.

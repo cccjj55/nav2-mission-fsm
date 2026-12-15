@@ -1,130 +1,91 @@
-# 仿真平台需求书：资产 · 场景 · 视觉 · 并行评测
+# Simulation platform requirements
 
-> 面向两个应用场景（仓储车队 / 产线上下料），把"仿真平台"拆成可验收的五层。
-> 每条需求都带**验收标准**和**当前状态**（✅ 已有可跑代码 / 🟡 部分 / ⬜ 未开始），状态与仓库一一对应，不虚标。
-> 业务参数仍为**设定值**（见 `29_课题需求书`），技术指标为**实测值**。
+The platform supports two synthetic workloads. The [fleet study](PROJECT_BRIEF_fleet.md) estimates aisle capacity. The [pick regression](GRASP_REPORT.md) checks contact, clearance and payload motion in MuJoCo. The workloads share asset preparation, scene generation and evaluation tools.
 
----
+The tables separate acceptance targets from current evidence. **Verified** applies only to the named test or workload. **Partial** identifies remaining checks. **Planned** describes a target without a recorded acceptance result. The [warehouse operating assumptions](REQUIREMENTS_fleet.md) are hypothetical.
 
-## 0. 平台分层与边界
+## Workload requirements
 
-```
-┌──────────────────────────────────────────────────────────────┐
-│ L5 应用层   仓储车队吞吐 / 产线抓取成功率 / 训练数据生成        │
-├──────────────────────────────────────────────────────────────┤
-│ L4 评测层   批量场景调度 · 指标聚合 · 并行加速 · checksum 校验  │
-├──────────────────────────────────────────────────────────────┤
-│ L3 感知仿真  RGB-D / 相机内外参 / 噪声模型 / 语义与实例标注     │
-├──────────────────────────────────────────────────────────────┤
-│ L2 物理层   刚体动力学 · 接触 · 关节驱动 · 传感器时间对齐       │
-├──────────────────────────────────────────────────────────────┤
-│ L1 资产层   URDF/MJCF/USD · 碰撞体 · 惯量 · 材质 · LOD          │
-└──────────────────────────────────────────────────────────────┘
-```
+| Capability | Warehouse fleet | Pick and place |
+| --- | --- | --- |
+| Physics | Kinematic traffic and queueing | Articulated rigid bodies, contact and friction |
+| Assets | Simplified racks, stations and vehicles | Arm, gripper and payload with validated inertia and collision geometry |
+| Vision | Optional overhead camera | Wrist and external cameras for the proposed pose estimator |
+| Variation | Layout, speed and order arrivals | Object pose, material, light, friction and mass |
+| Metrics | Orders per hour, waiting time and saturation | Pick success, cycle time and degradation under randomization |
+| Design scale | Thousands of lightweight cases | Hundreds of cases with contact and rendering |
 
-**平台不做什么**（写进需求书，避免无限膨胀）：
-不做渲染器本身、不做 CAD 建模、不做真机驱动；只做**资产规范化 → 场景装配 → 仿真执行 → 批量评测**这条链。
+The five layers below cover asset normalization, simulation, perception, scene assembly and evaluation. CAD authoring, renderer development and hardware drivers are outside scope.
 
----
+## L1. Asset validation
 
-## 1. L1 资产层：3D 资产规范
+The [asset checker](../warehouse_amr_platform/warehouse_amr_platform/asset_check.py) reads URDF and MJCF. The [UR5e report](PLATFORM_REPORT.md) records seven bodies that passed the inertia checks and 20 resolved mesh references. A model can load with implausible physical parameters, so the checks run independently of scene loading.
 
-| 编号 | 需求 | 验收标准 | 状态 |
-|---|---|---|---|
-| A1 | 支持 URDF → MJCF 转换，保留关节层级、限位、轴向 | 转换后关节数与自由度一致；限位误差 < 1e-6 | ⬜ |
-| A2 | 惯性参数校验：质量为正、惯量矩阵正定、主轴合理 | 每个 link 输出特征值与条件数；退化 link 报错 | ⬜ |
-| A3 | 碰撞体与视觉体分离，并提供低模碰撞代理 | 单资产三角面数：视觉 ≥ 碰撞；碰撞代理 ≤ 视觉的 20% | ⬜ |
-| A4 | 材质与 PBR：基色/粗糙度/金属度贴图，统一到 2 的幂尺寸 | 贴图尺寸合规率 100%；缺贴图有 fallback | ⬜ |
-| A5 | LOD 分级：L0 全模 / L1 50% / L2 20% | 三级 LOD 均能加载且包围盒一致（误差 < 2%） | ⬜ |
-| A6 | 资产体检报告（markdown + json） | 每个资产一份报告，含质量、惯量、面数、贴图、缺失项 | ⬜ |
+| ID | Acceptance target | Current evidence |
+| --- | --- | --- |
+| A1 | Convert URDF to MJCF while preserving joint hierarchy, axes, joint count and degrees of freedom. Limit errors must be below 1e-6. | Planned. Reading both formats does not establish conversion fidelity. |
+| A2 | Check positive mass, positive-definite inertia and principal moments. Report eigenvalues and condition numbers per link and flag degenerate links. | Verified for the documented mass, inertia and triangle-inequality tests. |
+| A3 | Separate visual and collision meshes. Limit collision geometry to 20% of visual triangle count. | Planned. Mesh reference checks do not measure triangle counts. |
+| A4 | Validate power-of-two dimensions on every base color, roughness and metallic texture. Provide a fallback for missing maps. | Planned |
+| A5 | Load three levels of detail at 100%, 50% and 20% geometry, with bounding boxes within 2%. | Planned |
+| A6 | Produce Markdown and JSON per asset covering mass, inertia, face counts, textures and omissions. | Partial. Current reports cover bodies and mesh references. |
 
-**为什么资产层要先做**：JD 里"USD 资产制作与管理""碰撞体/质量/摩擦配置"是高频要求，
-而这类工作的失败模式是**静默的**——惯量不合法照样能加载，仿真结果却悄悄错掉。
+## L2. Dynamics and timing
 
----
+| ID | Acceptance target | Current evidence |
+| --- | --- | --- |
+| P1 | Support position, velocity and torque control. Match the analytical pendulum period within 2%. | Planned analytical check. MuJoCo supplies the rigid-body dynamics. |
+| P2 | Record contact stiffness, damping and friction in metadata. Require bitwise repeatability for identical inputs. | Partial. The picking cases exercise MuJoCo contact. |
+| P3 | Align sensor and controller clocks without drift at 50 Hz control and 500 Hz physics. | Planned |
+| P4 | Keep energy drift below 5% after 10,000 passive steps. | Planned |
+| P5 | Repeat a seeded multi-robot or multi-object simulation with identical state histories. | Partial. Fleet tests cover seeded outputs. The sweep checksum covers selected counters only. |
 
-## 2. L2 物理层：刚体、接触与时间
+## L3. Vision and sensors
 
-| 编号 | 需求 | 验收标准 | 状态 |
-|---|---|---|---|
-| P1 | 刚体动力学（关节链）可用，支持位置/速度/力矩控制 | 单摆周期误差 < 2%（对解析解） | ⬜（MuJoCo 提供，自写版待做） |
-| P2 | 接触参数可配置（刚度、阻尼、摩擦），并记录到场景元数据 | 同场景重跑结果 bit-identical | 🟡（MuJoCo 默认参数） |
-| P3 | 传感器与控制的时间对齐（固定步长、可配控制频率） | 控制频率 50 Hz / 物理 500 Hz 时无累积漂移 | ⬜ |
-| P4 | 仿真稳定性：长时间 rollout 不发散 | 10 000 步后能量漂移 < 5%（被动系统） | ⬜ |
-| P5 | 多机器人/多物体场景的确定性 | 同 seed 两次运行逐位一致 | ✅（`warehouse_amr_fleet` 已保证） |
+The [render probe](../warehouse_amr_platform/warehouse_amr_platform/render_probe.py) measures frames per second at a specified resolution. Training capacity estimates also need environment steps per second and the number of rendered frames per step.
 
----
+| ID | Acceptance target | Current evidence |
+| --- | --- | --- |
+| V1 | Render offscreen RGB with configurable resolution and camera pose. Check dimensions and channels, then export intrinsics. | Partial. RGB output and intrinsics export are available. Full camera calibration remains open. |
+| V2 | Produce depth, instance and semantic masks. Measure less than 1% depth error on a known plane. | Partial. The 2 m plane passed the depth check. Segmentation remains open. |
+| V3 | Configure Gaussian noise, quantization and optional motion blur. Save parameters with each scene. | Planned |
+| V4 | Specify seeded distributions for lighting intensity, color temperature, material textures, camera pose and background. | Partial. The [vision study](VISION_REPORT.md) varies lighting, camera position and material hue. |
+| V5 | Record frames per second, resolution and rendering backend at 640 × 480 or 1280 × 720. | The [render report](PLATFORM_REPORT.md) records 29.3 fps over 30 UR5e frames at 640 × 480. Record GPU use with each new run. |
+| V6 | Export COCO or JSONL annotations, one record per image. Verify alignment on 20 sampled frames. | Planned |
 
-## 3. L3 感知仿真：视觉与传感器
+## L4. Scene generation
 
-| 编号 | 需求 | 验收标准 | 状态 |
-|---|---|---|---|
-| V1 | RGB 渲染（离屏），可配分辨率与相机内外参 | 输出图像尺寸/通道正确；内参矩阵可导出 | ⬜ |
-| V2 | 深度图与实例/语义分割 | 深度与几何一致性：已知平面距离误差 < 1% | ⬜ |
-| V3 | 传感器噪声模型：高斯噪声、量化、运动模糊（可选） | 噪声强度可配，参数写入场景元数据 | ⬜ |
-| V4 | 域随机化：光照强度/色温、材质贴图、相机位姿、背景 | 每个维度有取值范围与采样分布；同 seed 可复现 | ⬜ |
-| V5 | 渲染吞吐基线 | 报 fps @ 分辨率（如 640×480 / 1280×720），注明是否 GPU | ⬜ |
-| V6 | 标注导出（COCO / 自定义 JSONL） | 标注与图像一一对应，抽检 20 帧无错位 | ⬜ |
+| ID | Acceptance target | Current evidence |
+| --- | --- | --- |
+| S1 | Validate JSON fields for dimensions, shelves, objects, stations and lights. Reject invalid fields. | Partial. The [scene generator](../warehouse_amr_platform/warehouse_amr_platform/scene_gen.py) takes a `SceneSpec`. |
+| S2 | Reproduce the same scene hash from a seed and quantify layout differences across seeds. | Partial. A fixed specification and seed reproduce the same MJCF. Fleet seeds vary vehicle assignments and speeds on a fixed layout. |
+| S3 | Sample reachable, collision-free, graspable poses with over 90% acceptance. Classify failures. | Planned |
+| S4 | Store layout, lighting, materials and randomization ranges in each scene's `meta.json`. | Partial. The generator writes scene metadata. |
+| S5 | Export 100 MJCF or USD scenes, record elapsed time and storage, and verify checksums from a manifest. | Planned batch study |
 
-**V5 是这一层最容易做成"看起来有"的一层**：不报 fps 的视觉仿真，无法用于训练规模评估。
-参考口径：`env-steps/s` 与 `frames/s` 两个数必须同时给，否则"训练一小时能跑多少帧"无从回答。
+## L5. Batch evaluation
 
----
+| ID | Acceptance target | Current evidence |
+| --- | --- | --- |
+| E1 | Schedule jobs in a process pool and resume without repeating completed cases. | Partial. The [fleet benchmark](../warehouse_amr_fleet/warehouse_amr_fleet/bench.py) uses a process pool. Resume support remains open. |
+| E2 | Fail when serial and parallel result checksums differ. | Verified for fleet size, seed, orders and recoveries. |
+| E3 | Report sample counts and confidence intervals for success, cycle time, throughput and failure modes. | Partial. The fleet and vision studies report sample counts and aggregate metrics. Confidence intervals remain open. |
+| E4 | Compare speedup at two task durations with identical code and worker count. | The [fleet study](PROJECT_BRIEF_fleet.md) records 3.08× and 10.56× with 12 workers. |
+| E5 | Generate CSV, Markdown and plots in one run and refresh the documentation. | Partial. The fleet benchmark writes CSV and prints tables. |
 
-## 4. L4 场景层：程序化生成
+## Milestones and deliverables
 
-| 编号 | 需求 | 验收标准 | 状态 |
-|---|---|---|---|
-| S1 | 场景描述用 JSON（尺寸、货架布局、物体列表、站台、光照） | schema 校验；非法字段报错而非静默忽略 | ⬜ |
-| S2 | 由 seed 生成 N 个变体场景 | 同 seed 场景 hash 一致；不同 seed 布局差异可量化 | 🟡（车队布局已 seed 化） |
-| S3 | 物体位姿采样：无碰撞、在工作空间内、可抓取 | 采样成功率 > 90%，失败原因分类统计 | ⬜ |
-| S4 | 场景元数据（布局、光照、材质、随机化范围）随场景落盘 | 每个场景一个 `meta.json`，字段齐全 | ⬜ |
-| S5 | 批量导出（MJCF/USD）+ 清单 | 100 个场景导出时间与体积可测；清单可复算 hash | ⬜ |
+| Milestone | Requirements | Acceptance artifact |
+| --- | --- | --- |
+| M1. Asset checks | A1–A3, A6 | Audit a real URDF and document conversion and geometry checks. |
+| M2. Offscreen cameras | V1, V2 | RGB-D output plus camera intrinsics and extrinsics in JSON. |
+| M3. Seeded scenes | S1, S2, S4 | 20 scene variants with metadata. |
+| M4. Batch evaluation | E1–E3 | Matching serial and parallel results with a tested resume path. |
+| M5. Randomization | V4, E3 | Success rate by randomization strength, with sample counts and uncertainty. |
 
----
+## Scope and provenance
 
-## 5. L5 评测层：批量、并行与指标
-
-| 编号 | 需求 | 验收标准 | 状态 |
-|---|---|---|---|
-| E1 | 场景批量调度（进程池/队列），支持断点续跑 | 中断后重跑不重复计算已完成场景 | 🟡（进程池已有，断点续跑未做） |
-| E2 | 并行正确性：串行/并行结果 checksum 一致 | 断言相等，不等即失败 | ✅（fleet 已实现） |
-| E3 | 指标聚合：成功率、周期时间、吞吐、失败原因分布 | 每个指标带样本数与置信区间 | 🟡（吞吐/等待已有，置信区间未做） |
-| E4 | 并行加速比随任务粒度变化可测 | 同代码两个任务长度下给出两行 speedup | ✅（3.08× / 10.56×） |
-| E5 | 结果产物：CSV + markdown 表 + 图 | 一键生成，数字回写文档 | 🟡（CSV/表已有，图待做） |
-
----
-
-## 6. 两个场景对平台的具体要求
-
-| 能力 | 仓储车队 | 产线上下料（机械臂） |
-|---|---|---|
-| 物理 | 运动学足够（通道容量） | 必须刚体 + 接触 + 摩擦 |
-| 资产 | 货架/站台/AGV 简化体 | 臂 + 夹爪 + 工件，惯量与碰撞体必须准 |
-| 视觉 | 可选（顶视监控相机） | **必需**：腕部相机 + 外部相机，用于抓取位姿估计 |
-| 随机化 | 布局 + 车速 + 订单到达 | 物体位姿 + 材质 + 光照 + 摩擦 + 质量 |
-| 主指标 | orders/h、每单等待、拐点 | 抓取成功率、周期时间、随机化后的退化曲线 |
-| 平台压力 | 场景数多（千级）、单场景轻 | 场景数中（百级）、单场景重（渲染 + 接触） |
-
-**结论**：两条线共用 L1/L4/L5，差异集中在 L2/L3 —— 所以资产层与评测层应当先做通用版本。
-
----
-
-## 7. 里程碑（按"能验收"排序）
-
-| 里程碑 | 内容 | 验收物 |
-|---|---|---|
-| M1 | 资产体检工具（A1–A3、A6） | 一份真实 URDF 的体检报告 |
-| M2 | 离屏渲染 + 传感器参数导出（V1、V2 部分） | 一张 RGB-D 与内外参 json |
-| M3 | 场景 JSON + seed 生成 + 元数据（S1、S2、S4） | 20 个场景 + meta |
-| M4 | 批量评测 + checksum（E1、E2、E3） | 并行与串行一致的结果表 |
-| M5 | 域随机化扫描 + 退化曲线（V4、E3） | 成功率 vs 随机化强度曲线 |
-
----
-
-## 8. 风险与不做的事
-
-1. **渲染精度不追求照片级**：目标是"够训练"，不做 PBR 校准与光谱一致。
-2. **不做 USD 全链路**：先 MJCF 打通；USD 只在需要 Isaac 生态时接入（避免被工具链绑死）。
-3. **不做真机数据采集**：sim-real 差距用公开数据集或文献值对照，并在报告里标注。
-4. **资产来源合规**：只用公开许可资产（如 MuJoCo Menagerie、YCB），并在仓库写 NOTICE。
+- Use MJCF first. Add USD integration only for workflows that require Isaac tooling.
+- Evaluate rendered images against task metrics. Photorealistic PBR calibration and spectral matching remain outside scope.
+- Use public datasets or published references for any future simulation-to-hardware comparison. Label the source and conditions explicitly. This study collects no hardware data.
+- Check asset licenses individually, including MuJoCo Menagerie and YCB references, and document attribution in [NOTICE.md](../NOTICE.md).

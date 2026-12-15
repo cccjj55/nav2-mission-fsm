@@ -141,24 +141,24 @@ def render_table(summary: Dict, meta: Optional[Dict] = None) -> str:
     reasons_text = ', '.join(f'{k} x{v}' for k, v in sorted(reasons.items())) or '-'
 
     lines = [
-        '| 指标 / metric | 值 / value |',
+        '| Metric | Value |',
         '| --- | --- |',
-        f"| 任务数 missions | {summary['missions']} |",
-        f"| 成功率 success rate | {summary['success_rate'] * 100:.1f} % "
+        f"| Missions | {summary['missions']} |",
+        f"| Success rate | {summary['success_rate'] * 100:.1f} % "
         f"({summary['succeeded']}/{summary['missions']}) |",
-        f"| 单任务耗时 mean | {summary['duration_mean_s']:.1f} s |",
-        f"| 单任务耗时 P50 | {summary['duration_p50_s']:.1f} s |",
-        f"| 单任务耗时 P95 | {summary['duration_p95_s']:.1f} s |",
-        f"| 导航目标数/任务 mean | {summary['nav_goals_mean']:.2f} |",
-        f"| 重试次数合计 retries | {summary['retries_total']} |",
-        f'| 失败原因 failure reasons | {reasons_text} |',
+        f"| Mean mission duration | {summary['duration_mean_s']:.1f} s |",
+        f"| Mission duration P50 | {summary['duration_p50_s']:.1f} s |",
+        f"| Mission duration P95 | {summary['duration_p95_s']:.1f} s |",
+        f"| Mean navigation goals per mission | {summary['nav_goals_mean']:.2f} |",
+        f"| Total retries | {summary['retries_total']} |",
+        f'| Failure reasons | {reasons_text} |',
     ]
     if meta.get('sim') or meta.get('hardware'):
-        lines.append(f"| 环境 environment | {meta.get('sim') or meta.get('hardware')} |")
+        lines.append(f"| Environment | {meta.get('sim') or meta.get('hardware')} |")
     if meta.get('git_sha'):
-        lines.append(f"| 版本 commit | `{meta['git_sha'][:8]}` |")
+        lines.append(f"| Commit | `{meta['git_sha'][:8]}` |")
     if meta.get('timestamp'):
-        lines.append(f"| 采集时间 collected | {meta['timestamp']} |")
+        lines.append(f"| Collected | {meta['timestamp']} |")
     return '\n'.join(lines)
 
 

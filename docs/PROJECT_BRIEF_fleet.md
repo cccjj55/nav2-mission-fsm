@@ -1,116 +1,78 @@
-# 课题简介：仓储物流场景下的多机器人调度与仿真吞吐优化
+# Warehouse fleet capacity and parallel simulation
 
-> 本文件是项目的研究式说明（problem → related work → method → experiments → limits），
-> 用于面试讲解与作品集展示。**合作与署名以实际参与为准，未参与的协作关系不写入任何材料。**
+A Python traffic simulator measures completed routes and queueing on a fixed warehouse grid. Across six seeds per fleet size, increasing the fleet from 2 to 16 robots raised throughput from **96 to 730 completed routes per simulated hour**. Mean waiting time per completed route rose from 4.6 to 8.4 seconds.
 
----
+[Reproduce the sweep](#reproduce-the-sweep) · [Operating assumptions](REQUIREMENTS_fleet.md) · [Simulation code](../warehouse_amr_fleet/warehouse_amr_fleet/world.py) · [Invariant tests](../warehouse_amr_fleet/tests/test_fleet.py)
 
-## 1. 场景与应用背景
+## Scope
 
-**场景**：电商仓 / 3C 制造车间的整箱拣选。典型参数：货架通道宽 2–3 m、单层 20×32 格、
-6 个取货站台与 6 个放货站台、AGV 车速 1.2–1.8 m/s、订单到达率 40–120 单/小时。
+The motivating scenario is full-case picking in an electronics or e-commerce warehouse. Illustrative parameters include 2–3 m aisles, six pickup and six drop-off positions, vehicle speeds of 1.2–1.8 m/s and 40–120 incoming orders per hour. These values describe a hypothetical facility.
 
-**要解决的问题**：仓库扩容时最先遇到的不是"单车能不能跑"，而是
-**"加车还能不能换来产能"**——以及如果不能，瓶颈在布局、在调度、还是在单车动力学。
+The simulator runs closed routes continuously. One completed loop counts as one order. The throughput figures measure traffic capacity under continuous demand. The model has no arrival queue or calibrated conversion from cells to meters.
 
-**为什么值得做**：工业界的扩产决策通常靠经验或商业软件的黑盒仿真；而公开可复现的
-"布局 × 车队规模 × 调度规则 → 吞吐"的对照实验很少。这套仿真的价值在于**把扩产问题变成一个可复现的参数扫描**。
+| Reference approach | Design choice in this study |
+| --- | --- |
+| Warehouse modeling in FlexSim or AnyLogic | Publish the grid, rules and seeded inputs in Python so the sweep can run independently. |
+| Multi-agent pathfinding, including conflict-based search (CBS) | Use one-way routes and local queues to study throughput and wait time. The experiment does not optimize joint paths. |
+| Reinforcement learning for dispatch | Establish a deterministic scheduling baseline before introducing training cost or learned policies. |
 
----
+## Fleet throughput
 
-## 2. 相关工作与差异
+Each of the 30 scenarios runs for 300 simulated seconds. The [runner](../warehouse_amr_fleet/warehouse_amr_fleet/runner.py) divides route completions by simulated hours and total robot waiting time by completions. The table averages these quantities over seeds 0–5. The last two columns sum events across seeds.
 
-| 方向 | 代表 | 本文差异 |
-|---|---|---|
-| 商业仓储仿真 | FlexSim / AnyLogic | 闭源、参数不可查；本文全部参数与代码公开，结果可由 seed 复现 |
-| 多机器人路径规划 | CBS / MAPF 系列（Sharon et al.） | 关注"最优无碰路径"，计算昂贵；本文关注**吞吐与等待**，用单向环路把冲突从"求解"降级为"排队" |
-| 学习型调度 | RL-based dispatching | 需要大量训练；本文先建立**可解释的基线**，再谈学习 |
+| Robots | Mean orders per run | Orders/h | Mean wait per order | Recoveries | Shared cells |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 8.0 | 96 | 4.60 s | 0 | 0 |
+| 4 | 13.8 | 166 | 7.70 s | 0 | 0 |
+| 8 | 29.3 | 352 | 7.46 s | 0 | 0 |
+| 12 | 44.7 | 536 | 8.06 s | 0 | 0 |
+| 16 | 60.8 | 730 | 8.42 s | 0 | 0 |
 
-**一句话定位**：不是求解最优路径，而是**量化布局与车队规模的产能边界**。
+An eightfold fleet increase produced a 7.6-fold throughput increase. Throughput continued to rise through 16 robots. The sweep does not locate a saturation point or isolate the cause of the extra waiting.
 
----
+## Traffic model
 
-## 3. 方法
+- **Layout.** The [scenario generator](../warehouse_amr_fleet/warehouse_amr_fleet/scenarios.py) places shelf blocks on a 32 × 20 grid. Traffic moves right on even rows, down the right edge, left on odd rows and up the left edge. This prevents opposing traffic on the same aisle.
+- **Routes.** Robots start in distinct cells along the left staging lane. Breadth-first search constructs outbound and return routes. The seed controls drop-off choices, route tie-breaking and speed multipliers of 0.8–1.2 applied to 1.5 cells/s. Different speeds allow queues to form.
+- **Occupancy.** Robots advance in ID order every 50 ms. Each robot reserves the cell it enters. The occupancy map follows `Robot.cell` and updates on each move. A check at the end of every tick counts shared cells.
+- **Recovery.** If every active robot waits for at least 5 s, the lowest-ID robot attempts to back up one cell if available. Zero recovery events in this sweep do not guarantee that all possible layouts are deadlock-free.
 
-### 3.1 世界模型
-- 网格地图（32×20），货架为不可通行块，通道为**单向环路**：偶数行向右、右墙向下、奇数行向左、左墙向上。
-- 选择单向环路的理由：双向通道在实测中产生大量"对向交换死锁"，恢复动作（后退）会反复触发；
-  单向化后**正面相遇在构造上不可能**，冲突退化为"跟车排队"。
+## Parallel evaluation
 
-### 3.2 占用与冲突
-- 机器人占用"正在进入的格子"，**占用与位置是同一个变量**，随移动原子转移。
-- 按 id 顺序服务，保证同一 seed 复现同一轨迹。
-- 死锁定义为"全员等待且无人可动"，恢复策略为最低 id 后退一格（若该格空闲）。
+The [benchmark](../warehouse_amr_fleet/warehouse_amr_fleet/bench.py) runs the same 30 cases serially and with a process pool. These historical wall times include process pool startup and teardown. The recorded speedups use unrounded timings.
 
-### 3.3 车队与速度异质性
-- 每台机器人速度乘 0.8–1.2 的随机因子——否则同步速度下不会出现排队，仿真会"假快"。
+| Simulated time per case | Serial | 12 workers | Speedup | Checksums |
+| ---: | ---: | ---: | ---: | --- |
+| 300 s | 1.49 s | 0.48 s | 3.08× | Match |
+| 900 s | 10.84 s | 1.03 s | 10.56× | Match |
 
-### 3.4 并行评测
-- 场景 = (车队规模, seed)；批量场景在进程池上并行，**串行与并行两侧都输出结果 checksum**，
-  不一致即判定并行实现有 bug（丢任务/乱序），而不是把差异平均掉。
+Longer jobs spread process startup and serialization costs over more simulated steps. The timings do not isolate each cost or predict performance on other machines.
 
----
+For each result, the checksum includes fleet size, seed, orders and recoveries. The benchmark sorts rows by fleet size and seed before hashing, so completion order has no effect. A mismatch exits with status 1. Waiting times, shared-cell counts and full trajectories require separate checks.
 
-## 4. 实验
+## Earlier failure cases
 
-### 4.1 吞吐随车队规模（300 s 仿真 × 6 seeds 均值）
+| Prototype | Observation | Corrective change |
+| --- | --- | --- |
+| Single-cell station | Eight robots completed zero orders and triggered 54 stalls in 300 s. | Expand station banks to six cells. |
+| Bidirectional grid | Separate reservations and positions produced 23–8,000 shared-cell events. | Derive occupancy from the robot's current cell and update it during each move. |
+| Loop reentry | Sixteen robots produced 56 shared-cell events when returning to the start. | Check occupancy before reentry and wait if the start cell is busy. |
 
-| 机器人 | 订单/次 | 订单/小时 | 每单等待 | 碰撞 |
-|---|---|---|---|---|
-| 2 | 8.0 | 96 | 4.6 s | 0 |
-| 4 | 13.8 | 166 | 7.7 s | 0 |
-| 8 | 29.3 | 352 | 7.5 s | 0 |
-| 12 | 44.7 | 536 | 8.1 s | 0 |
-| 16 | 60.8 | 730 | 8.4 s | 0 |
+## Reproduce the sweep
 
-**结论**：8 倍车队只带来 7.6 倍产能，差额以等待时间形式出现；在本布局下，16 台尚未触及硬饱和，
-但边际收益已开始下降。
-
-### 4.2 并行扫描的规模效应（30 个场景）
-
-| 每场景仿真时长 | 串行 | 12 进程 | 加速 | checksum |
-|---|---|---|---|---|
-| 300 s | 1.49 s | 0.48 s | 3.08× | 一致 |
-| 900 s | 10.84 s | 1.03 s | **10.56×** | 一致 |
-
-**结论**：短任务被进程启动与序列化主导；把单任务拉长 3 倍，同一份代码在 12 核上接近线性。
-
-### 4.3 失效模式记录（来自三次迭代）
-
-| 版本 | 观察 | 根因 | 修正 |
-|---|---|---|---|
-| v1 单站台 | 8 台时 0 订单、54 次死锁 | 单格站台是瓶颈 | 站台改为 6 格一排 |
-| v2 双向网格 | 23–8000 次"同格" | 释放占用但机器人未移动 | 占用与位置合并为同一变量 |
-| v3 环路重入 | 16 台时 56 次同格 | 回到起点时未检查占用 | 起点被占则原地等待 |
-
----
-
-## 5. 局限
-
-- **运动学模型**：不含轮胎打滑、加速度限制、电池；结论适用于"通道容量"层面，不适用于单车控制。
-- **布局单一**：只在一种货架布局上扫描；不同通道宽度与站台数量未做系统实验。
-- **调度规则固定**：先到先服务 + id 优先，未与 CBS、拍卖式调度对比。
-- **无真机验证**：所有结论来自仿真；实车吞吐会因充电、人工干预进一步下降。
-
----
-
-## 6. 可复现性
+Run from the repository root in Bash with Python and pytest installed.
 
 ```bash
 cd warehouse_amr_fleet
-PYTHONPATH=. python -m pytest tests -q                       # 8 个不变量
-PYTHONPATH=. python -m warehouse_amr_fleet.bench \\
-    --robots 2,4,8,12,16 --seeds 6 --seconds 300 --workers 12
+PYTHONPATH=. python -m pytest tests -q
+PYTHONPATH=. python -m warehouse_amr_fleet.bench \
+    --robots 2,4,8,12,16 --seeds 6 --seconds 300 --workers 12 --out results/fleet.csv
+PYTHONPATH=. python -m warehouse_amr_fleet.bench \
+    --robots 2,4,8,12,16 --seeds 6 --seconds 900 --workers 12 --out results/fleet_900.csv
 ```
 
-- 每个场景由 seed 唯一确定；`--workers` 只影响墙钟时间，不影响结果（checksum 断言）。
-- CI 每次 push 跑不变量测试与一次并行快扫。
+The [fleet workflow](../.github/workflows/fleet-ci.yml) runs eight tests and a smaller two-worker sweep on pushes and pull requests. CSV files are local outputs. Worker count affects wall time and should leave the selected counters unchanged.
 
----
+## Limits and follow-up
 
-## 7. 如果要做成真正的课题（待办）
-
-1. 布局维度：通道宽度 × 站台数量 × 车队规模三维扫描，画产能曲面。
-2. 调度对比：FCFS / 拍卖 / CBS 在同一布局下的吞吐-等待曲线。
-3. 与真机对齐：用一台实车的实测速度与转弯半径校准参数，报告 sim-real 差距。
-4. 学习型调度：在仿真里训练 dispatcher，与 FCFS 对比（需说明训练成本）。
+This kinematic model omits slip, acceleration limits, charging and human interventions. It covers one layout and one ID-priority traffic rule. The measurements cannot support a hardware throughput estimate. Follow-up experiments include varying aisle widths and station counts, comparing FCFS, auctions and CBS, calibrating speed and turning radius on a vehicle, and reporting training costs for learned dispatchers.

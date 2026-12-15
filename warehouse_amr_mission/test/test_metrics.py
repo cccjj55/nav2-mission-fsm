@@ -79,10 +79,14 @@ def test_write_summary_artifact_shape(tmp_path):
 
 
 def test_render_table_contains_the_numbers():
-    table = render_table(summarize(results()), {'git_sha': 'abcdef1234', 'timestamp': '2026-01-01'})
-    assert '75.0 % (3/4)' in table
-    assert 'abcdef12' in table
-    assert table.startswith('| 指标 / metric | 值 / value |')
+    meta = {'sim': 'Gazebo', 'git_sha': 'abcdef1234', 'timestamp': '2026-01-01'}
+    table = render_table(summarize(results()), meta)
+    assert table.startswith('| Metric | Value |')
+    assert '| Success rate | 75.0 % (3/4) |' in table
+    assert '| Environment | Gazebo |' in table
+    assert '| Commit | `abcdef12` |' in table
+    assert '| Collected | 2026-01-01 |' in table
+    assert all(line.split('|')[1].isascii() for line in table.splitlines())
 
 
 def test_render_readme_block_has_markers():
