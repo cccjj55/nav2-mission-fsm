@@ -1,29 +1,47 @@
-# ROS 2 Warehouse AMR
+# 仓储机器人任务与仿真评测 · Warehouse AMR
 
-**仓储自主移动机器人（AMR）软件栈：Nav2 导航 + 任务状态机 + 可复现基准。**
-ROS 2 Humble · Gazebo Classic · 差速底盘 · 一条命令起全栈。
+**一张出库单，两类容易漏掉的故障。** 车驶向拣选台时，导航目标可能超时。机械臂到达指定位置时，吸盘也可能悬在箱子上方。这里分别用 ROS 2 / Nav2 任务状态机、MuJoCo 拣选回归和车队交通模型研究这些问题。三个模块可独立运行。
 
-[![ci](https://github.com/cccjj55/nav2-mission-fsm/actions/workflows/ci.yml/badge.svg)](https://github.com/cccjj55/nav2-mission-fsm/actions/workflows/ci.yml)
+[导航任务代码](warehouse_amr_mission/warehouse_amr_mission/mission_server.py) · [抓取判分与复现](docs/GRASP_REPORT.md) · [三条原始记录](docs/pick_cases.jsonl) · [车队实验](docs/PROJECT_BRIEF_fleet.md)
 
-> **Why keep the mission FSM free of ROS imports**: On real robotics integration days (learned the hard way on competition vehicles), retry budgets, goal cancellations, and watchdog timeouts are the first things that break under stress—and the slowest things to test if every branch needs Gazebo running. Putting pure-Python transitions in `mission_fsm.py` lets 24 state-machine tests finish in 0.2 s, while `mission_server.py` stays a thin async Nav2 adapter.
-[![ROS 2](https://img.shields.io/badge/ROS%202-Humble-blue)](https://docs.ros.org/en/humble/)
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![tests](https://img.shields.io/badge/unit%20tests-24%20passing-brightgreen)](warehouse_amr_mission/test)
+![UR5e 三路 MuJoCo 实测回放，左侧稳定抬箱，中间工具偏高空抓，右侧触碰货架即停止](docs/img/pick_replay.gif)
 
-<!-- 录一段 20 秒 GIF 放在这里，转化率最高的位置，做法见 docs/DEMO.md -->
-<!-- ![demo](docs/media/demo.gif) -->
+**左**　目标 120 mm，箱体最终抬升 **119.6 mm**，连续 120 步保持在 117.68–119.57 mm。<br>
+**中**　工具指令偏高 12 mm，末端到目标仅差 0.1 mm，仍因未接触判为失败。<br>
+**右**　固定下探在第 457 步碰到悬挑板，立即停止。两次失败均未激活吸附约束。
 
-> **状态 / Status**
-> 仿真链路已验证（Gazebo Classic + Nav2 Humble，CI 每次构建并解析全部 launch）。
-> 真实底盘集成进行中：`ros2_control` 硬件插件用的是社区包 `diffdrive_arduino`，
-> 尚未在本仓库内完成实车验证，因此这里**不发布任何实车指标**。
-> 上游派生文件与原创文件的边界见 [`NOTICE.md`](NOTICE.md)。
+这三条是固定输入的回归用例，画面由 MuJoCo 状态重放生成。吸附采用理想焊接约束，尚未验证真空吸力、滑移或实机性能。
 
----
+## 我实现了什么
 
-> **课题说明**：本项目按"场景 → 相关工作 → 方法 → 实验 → 局限 → 复现"的结构整理，见 [docs/PROJECT_BRIEF_fleet.md](docs/PROJECT_BRIEF_fleet.md)。
->
-> 平台设计（资产 / 场景 / 视觉 / 并行评测五层）与验收标准见 [docs/REQUIREMENTS_platform.md](docs/REQUIREMENTS_platform.md)，场景前提与需求见 [docs/REQUIREMENTS_fleet.md](docs/REQUIREMENTS_fleet.md)。
+| 仓储环节 | 工程贡献 | 可以检查的证据 |
+| --- | --- | --- |
+| 导航派单 | 为每次 Nav2 请求分配独立标识。等待确认时防止重复派单，超时后隔离上一单迟到的成功回调 | [状态机](warehouse_amr_mission/warehouse_amr_mission/mission_fsm.py) · [回调回归](warehouse_amr_mission/test/test_goal_lifecycle.py) |
+| 拣选验收 | 修复吸盘坐标与自身比较的恒真判断。逐步检查杯体接触与货架碰撞，按箱体位移和保持区间判分 | [判分逻辑](warehouse_amr_platform/warehouse_amr_platform/pick_task.py) · [回归测试](warehouse_amr_platform/tests/test_pick.py) |
+| 场景与视觉 | 检查模型惯量、网格引用，生成可复现的光照、材质和相机扰动 | [资产与渲染](docs/PLATFORM_REPORT.md) · [漏检分析](docs/VISION_REPORT.md) |
+| 车队容量 | 实现单向通道占用和多进程参数扫描，比较 2–16 台机器人在合成仓库中的等待与吞吐 | [交通模型](warehouse_amr_fleet/warehouse_amr_fleet/world.py) · [批量实验](warehouse_amr_fleet/warehouse_amr_fleet/bench.py) |
+
+[![ROS CI](https://github.com/cccjj55/nav2-mission-fsm/actions/workflows/ci.yml/badge.svg)](https://github.com/cccjj55/nav2-mission-fsm/actions/workflows/ci.yml)
+[![Platform CI](https://github.com/cccjj55/nav2-mission-fsm/actions/workflows/platform-ci.yml/badge.svg)](https://github.com/cccjj55/nav2-mission-fsm/actions/workflows/platform-ci.yml)
+[![Fleet CI](https://github.com/cccjj55/nav2-mission-fsm/actions/workflows/fleet-ci.yml/badge.svg)](https://github.com/cccjj55/nav2-mission-fsm/actions/workflows/fleet-ci.yml)
+
+## 先跑一个回归
+
+从仓库根目录运行。任务层 29 项、车队 8 项测试均可脱离 ROS 执行。平台另有 35 项测试，完整运行需提供 UR5e 模型。
+
+```bash
+python -m pip install pytest
+PYTHONPATH=warehouse_amr_mission:warehouse_amr_fleet python -m pytest warehouse_amr_mission/test warehouse_amr_fleet/tests -q
+```
+
+复现上方三路画面需准备 [Menagerie UR5e 资产和 Python 环境](docs/GRASP_REPORT.md)。省略 `--gif` 即可只跑判分。
+
+```bash
+cd warehouse_amr_platform
+python -m warehouse_amr_platform.pick_replay "$UR5E_XML" --out pick_cases.jsonl --gif pick_replay.gif
+```
+
+[平台设计与验收](docs/REQUIREMENTS_platform.md) · [车队需求](docs/REQUIREMENTS_fleet.md) · [上游代码与授权](NOTICE.md)
 
 ## Simulation platform tooling (`warehouse_amr_platform`)
 
@@ -36,11 +54,9 @@ Two utilities that sit under every scenario, plus the acceptance report for both
 
 The counter-example matters as much as the pass: a `mass = 0`, a `diaginertia` with a negative
 principal moment, a triangle-inequality violation and a missing mesh are all caught by unit tests —
-because every engine loads those files happily and then simulates nonsense.
+because a malformed asset can invalidate an entire sweep.
 
-**The 8× warning**: a flat cube scene renders at 236 fps on the same machine while the UR5e scene
-renders at 29.3 fps. Scene complexity, not resolution, sets the budget — which is why a rendering
-number is only usable with the scene named next to it.
+At the same resolution on this machine, a flat cube scene rendered at 236 fps and the UR5e scene at 29.3 fps.
 
 ### Domain randomisation, measured
 
@@ -55,44 +71,29 @@ randomisation axes: light intensity, colour temperature, camera jitter, material
 | L3 (+camera jitter) | 90% | 1.9 px |
 | L4 (strong material mixing) | **68%** | 1.4 px |
 
-Lighting and colour temperature do **nothing** to a hue-based detector; hue mixing does. And the
-failure is *missed detections*, not biased ones — a distinction that decides whether a policy grabs
-nothing or grabs slightly wrong. Full report: [docs/VISION_REPORT.md](docs/VISION_REPORT.md).
+In this sweep recall fell to 68% under strong material mixing. The mean position error among
+detections stayed near 1.4 px. Full report in [docs/VISION_REPORT.md](docs/VISION_REPORT.md).
 
-### Pick task: randomisation is easy, occlusion is not
+### Pick regression
 
-UR5e + suction cup, 6D damped-least-squares IK, joint speed clamped to 2.5 rad/s (without the clamp
-the IK "teleports" the arm and cycle time becomes fiction — it measured 0.35 s before the clamp).
-
-| condition | success | cycle | IK residual |
-| --- | --- | --- | --- |
-| L0–L4: position ±5 cm, yaw ±28°, size ±5 mm, light ±40% | **8/8 at every level** | 1.31–1.34 s | 3.5–4.9 mm |
-| L5: shelf roof 5 cm above the pick zone, top-down approach | **3/6** | 4.14 s | 51.1 mm |
-| L5 + naive side approach (no reachability check) | **0/6** | 6.00 s | 317.4 mm |
-| L5 with a collider on the tool, fixed top-down | **0/4** | 2.74 s | — (shelf blocks the cup) |
-| L5 with collider + reachability planner | **0/4** | 6.93 s | picks `left-30`, then the cup scrapes the shelf |
-
-Workspace jitter does nothing to a 0.85 m arm — which is exactly why "we randomised the domain" is a
-weak claim on an easy task. Occlusion is what breaks the pick. And the side approach I added as a fix
-made it *worse*: it ignored orientation reachability. That failure is documented rather than deleted.
-With a real collider on the cup, the earlier 2/4 "successes" under the shelf disappeared — they were
-the arm passing through geometry. And the planner that fixes reachability still fails, because
-**endpoint IK feasibility is not path feasibility**: the missing piece is collision-checked path
-planning. Full report: [docs/GRASP_REPORT.md](docs/GRASP_REPORT.md).
+A 12 mm tool-height bias leaves a 0.1 mm position residual at the commanded pose while
+the suction cup misses the box. The [regression](docs/GRASP_REPORT.md) checks MuJoCo
+contact pairs on every step, activates an ideal weld only after alignment, then verifies
+the box height throughout a 240 ms hold. A shelf hit ends the episode immediately.
 
 See [docs/PLATFORM_REPORT.md](docs/PLATFORM_REPORT.md) for the full report and the updated
 acceptance matrix against [docs/REQUIREMENTS_platform.md](docs/REQUIREMENTS_platform.md).
 
 ```bash
 cd warehouse_amr_platform
-PYTHONPATH=. python -m pytest tests -q                                       # 9 checks
+PYTHONPATH=. python -m pytest tests -q
 PYTHONPATH=. python -m warehouse_amr_platform.asset_check model.xml out.json
 PYTHONPATH=. python -m warehouse_amr_platform.render_probe scene.xml 640 480 30 out_prefix
 ```
 
 ## Fleet traffic simulation (`warehouse_amr_fleet`)
 
-The ROS stack above answers "can one robot do the mission". This package answers the question a
+The ROS stack answers "can one robot do the mission". This package answers the question a
 logistics operator actually asks: **how many orders per hour does a fleet of N robots move through
 these aisles, and where does that stop scaling?**
 
@@ -141,35 +142,28 @@ PYTHONPATH=. python -m warehouse_amr_fleet.bench --robots 2,4,8,12,16 --seeds 6 
     --workers 12 --out results/fleet.csv
 ```
 
-**Boundary**: no rigid-body physics and no ROS runtime — this is a traffic and throughput model. The
-Gazebo/Nav2 stack above is what validates a single robot; this package is what validates a fleet plan.
+The traffic model runs without ROS or rigid-body physics. The
+Gazebo/Nav2 launch targets one vehicle. The traffic model evaluates fleet schedules independently.
 
-## 结果一览 / At a glance
+## ROS 2 / Nav2 仓储任务
 
 | 项 | 现在 |
 | --- | --- |
 | 定位-规划-控制 | Nav2 + AMCL + ros2_control + Gazebo Classic，`bringup_sim.launch.py` 一条命令起全栈 |
-| 任务层 | 与 ROS 解耦的状态机（每段航点重试上限 + 整单超时看门狗）；24 个 pytest，CI 里 0.2 s 跑完 |
+| 任务层 | 与 ROS 解耦的状态机（每段航点重试上限 + 整单超时看门狗），用单测覆盖失败分支 |
 | 度量层 | 随机 25 个目标压测 → JSONL → 成功率 / P50 / P95 / 失败原因（超时·取消·被拒），脚本回写 README |
 | 修过的坑 | `spawner.py`→`spawner`、Foxy 时代导航节点列表、AMCL 初始位姿落在地图原点；`CHANGELOG.md` 逐条记根因 |
 | 边界 | 仿真链路已验证；实车需自备 `diffdrive_arduino` 硬件插件，仓库里没有 |
 
 ---
 
-## 这是什么
-
-大多数 ROS 2 导航仓库停在"能跟着教程跑起来"。这个仓库补的是后面那半段：**任务怎么被调度、
-失败怎么被处理、结果怎么被度量**。
-
-三个自研部分（其余全部复用官方栈，见"边界"一节）：
-
 | 模块 | 文件 | 说明 |
 | --- | --- | --- |
-| 任务状态机 | [`mission_fsm.py`](warehouse_amr_mission/warehouse_amr_mission/mission_fsm.py) | 显式迁移表 + 重试预算 + 超时看门狗，**零 ROS 依赖**，24 个单测覆盖全分支 |
+| 任务状态机 | [`mission_fsm.py`](warehouse_amr_mission/warehouse_amr_mission/mission_fsm.py) | 显式迁移表 + 重试预算 + 超时看门狗，**零 ROS 依赖** |
 | 任务执行器 | [`mission_server.py`](warehouse_amr_mission/warehouse_amr_mission/mission_server.py) | Nav2 `NavigateToPose` 异步链接力，不阻塞 executor，状态迁移以 JSON 发布 |
 | 基准工具 | [`bench_goals.py`](warehouse_amr_mission/warehouse_amr_mission/bench_goals.py) + [`metrics.py`](warehouse_amr_mission/warehouse_amr_mission/metrics.py) | 随机目标压测 → JSONL/JSON → README 表格，成功率可当 CI 门禁 |
 
-## 30 秒跑起来
+## 启动 Gazebo 和 Nav2
 
 ```bash
 # 依赖：Ubuntu 22.04 + ROS 2 Humble + Gazebo Classic
@@ -223,7 +217,7 @@ graph LR
 | 仓储世界（货架 / 通道 / 充电座） | ✅ | `worlds/warehouse.world` |
 | Nav2 定位 + 规划 + 控制（Humble 参数） | ✅ | `config/nav2_params.yaml` |
 | 建图模式（slam_toolbox 异步） | ✅ | `launch/slam_launch.launch.py` |
-| 任务状态机（重试 / 超时 / 失败原因） | ✅ | `mission_fsm.py` + 24 单测 |
+| 任务状态机（重试 / 超时 / 失败原因） | ✅ | [状态机与回调测试](warehouse_amr_mission/test) |
 | 端到端随机目标压测 + 指标落盘 | ✅ | `bench_goals.py`, `metrics.py` |
 | CI（构建 + launch 解析 + 单测） | ✅ | `.github/workflows/ci.yml` |
 | 地图 | ⚠️ 合成示例图 | `maps/` 由 `scripts/make_demo_map.py` 生成，**不是**建图产物；真实建图命令见 `docs/BENCHMARK.md` |
@@ -233,7 +227,11 @@ graph LR
 | 多机调度 | ❌ 未实现 | Roadmap v0.4 |
 | 自动充电对接 | ❌ 未实现 | Roadmap v0.5 |
 
-## Benchmark（可复现）
+## Nav2 随机目标基准
+
+<details>
+<summary>仓库尚未提交 Nav2 压测数据。展开查看结果模板和统计口径。</summary>
+
 
 <!-- BENCH:START -->
 | 指标 / metric | 值 / value |
@@ -252,9 +250,11 @@ graph LR
 > `docs/benchmarks/latest.json`。本表当前为空，因为仓库里还没有提交基准运行结果——
 > **在拿到真实数据前，这里不会出现任何估算值。**
 >
-> 口径（写论文/汇报都按这个说）：一个 goal 从 `NavigateToPose` 发出到返回
+> 口径：一个 goal 从 `NavigateToPose` 发出到返回
 > `STATUS_SUCCEEDED` 记为成功；超时、取消、被拒都算失败并分原因统计；n、P50/P95、
 > 环境（仿真 real-time factor / 硬件型号）一起报。详见 [`docs/BENCHMARK.md`](docs/BENCHMARK.md)。
+
+</details>
 
 ## 仓库结构
 
@@ -272,14 +272,16 @@ nav2-mission-fsm/
 │   │   ├── mission_server.py         #   Nav2 action 调度 + JSON 状态发布
 │   │   ├── bench_goals.py            #   随机目标压测
 │   │   └── metrics.py                #   记录 / 聚合 / 渲染 README 表格
-│   └── test/                         #   24 个单测（pytest，无需 ROS）
+│   └── test/                         #   任务回归（pytest，无需 ROS）
+├── warehouse_amr_platform/           # MuJoCo 模型检查、视觉扰动与拣选回归
+├── warehouse_amr_fleet/              # 交通占用、路由与参数扫描
 ├── scripts/                          # make_demo_map.py, render_bench_table.py
 ├── docs/                             # ARCHITECTURE / BENCHMARK / DEMO / INTERVIEW_QA / ROADMAP
 ├── docker/                           # 可复现构建
 └── Makefile                          # build / unit / sim / bench / table / map
 ```
 
-## 工程决策（面试里真正会被追问的部分）
+## 导航任务的工程决策
 
 **1. 导航栈包装官方 `nav2_bringup`，不自己维护节点列表。**
 旧版是手抄的 Foxy launch（`nav2_recoveries/recoveries_server`、`default_bt_xml_filename`、
@@ -288,15 +290,15 @@ nav2-mission-fsm/
 
 **2. 状态机与 ROS 解耦。**
 `mission_fsm.py` 只依赖 `enum`/`dataclasses`，因此重试预算、超时、非法事件这些最容易写错的
-分支能在 0.2 秒内跑完 24 个用例。ROS 层只负责"把 action 结果翻译成事件"。
+分支能脱离 ROS 单独测试。ROS 层只负责"把 action 结果翻译成事件"。
 
-**3. 异步链接力，不阻塞 executor。**
+**3. 处理异步动作和迟到的响应。**
 `send_goal_async → get_result_async → callback` 串起来，另配 1 Hz 看门狗；任何一步挂住，
-超时分支仍然可达。（反面教材：在定时器里 `spin_until_future_complete`，Nav2 一慢就死锁。）
+超时分支仍然可达。任务 A 超时后如果 Nav2 才确认接单，执行器只取消旧目标，保留任务 B。
+[五个回归用例](warehouse_amr_mission/test/test_goal_lifecycle.py) 用可控 Future 验证这些分支，不需要启动 ROS。
 
-**4. 指标产出链固定为"跑 → JSONL → 聚合 → README 表格"。**
-`metrics.py` 是纯标准库，CI 里能跑；README 的数字带 `commit sha` 和环境列，
-避免"改了参数没重测就改 README"。
+**4. 通过 JSONL 复核每次导航结果。**
+`metrics.py` 只依赖 Python 标准库。运行后可从 JSONL 汇总成功率、耗时分位数和失败原因，再生成表格。
 
 **5. 参数文件从上游模板重生成，改动写在文件头。**
 `config/nav2_params.yaml` 顶部列了 4 处 delta（`robot_radius`、`max_vel_x`、`xy_goal_tolerance`、
@@ -309,17 +311,18 @@ v0.5 自动充电对接 → v1.0 实车与策略接口（VLA 子目标接入点�
 
 ## 边界与致谢
 
-- **原创**：`warehouse_amr_mission/**`、`launch/{launch_sim,bringup_sim,navigation_launch,slam_launch,launch_robot}.launch.py`、
+- **原创**：`warehouse_amr_platform/**`、`warehouse_amr_fleet/**`、`warehouse_amr_mission/**`、`launch/{launch_sim,bringup_sim,navigation_launch,slam_launch,launch_robot}.launch.py`、
   `config/nav2_params.yaml`、`worlds/`、`maps/`、`scripts/`、`docs/`、`docker/`、CI。
 - **派生自** [articubot_one](https://github.com/joshnewans/articubot_one)（Josh Newans, MIT）：
   `description/*.xacro`、`rsp/joystick/camera` launch 骨架、`my_controllers.yaml`、RViz 布局。
   逐文件清单见 [`NOTICE.md`](NOTICE.md)，原版权声明保留在 [`LICENSE`](LICENSE)。
 - 导航/建图/控制本体属于 [Nav2](https://github.com/ros-navigation/navigation2) 与
   [slam_toolbox](https://github.com/SteveMacenski/slam_toolbox)，本仓库提供的是参数、集成与任务层。
+- UR5e 模型与网格来自 [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie/tree/c78175e250ba36b0c131b8886bdce64eb77bb22a/universal_robots_ur5e)，运行时单独获取。
 
 ## 作者
 
-**陈泽一 (Chen Zeyi)** · 浙江大学（机械工程，M.Sc.）  
+**陈泽一 (Chen Zeyi)** · 浙江大学（机械工程）
 issues / PR 都看，复现不了的环境问题请附 `ros2 doctor --report`。
 
 ## 相关

@@ -1,17 +1,10 @@
-"""Bin-picking slice: reach, suction-grasp, lift.
+"""UR5e pick regression: contact-gated, idealised suction in MuJoCo.
 
-Scenario: a UR5e beside a picking table. A box of unknown size lands at a random pose inside a
-12 x 12 cm zone; the arm must bring a suction cup onto its top face and lift it 12 cm.
-
-Honest abstraction: the grasp is a **kinematic attach** (the box follows the cup once contact is
-within 1 cm), which is what a suction cup physically does. Contact-rich grasping with a two-finger
-gripper is a different problem and is listed as future work rather than faked here.
-
-Metrics: success rate, cycle time in simulated seconds, and IK residual at contact.
+A velocity-limited kinematic IK command drives the arm. Only an aligned cup/box contact
+may activate a weld. The box remains a simulated free body throughout the episode.
 """
 from __future__ import annotations
 
-import io
 import math
 from dataclasses import dataclass
 
@@ -21,36 +14,26 @@ UR5E_XML = None  # set by configure(); keeps this module importable without the 
 
 
 def configure(ur5e_path: str) -> None:
-    """Point the task at a UR5e MJCF.
-
-    Menagerie's file uses a relative ``meshdir``; a scene compiled from a *string* has no file
-    context, so the mesh directory is rewritten to an absolute path once and cached next to it.
-    """
-    import os
-    import re
+    """Load a Menagerie UR5e into memory without modifying the source model."""
+    from pathlib import Path
+    from xml.etree import ElementTree as ET
 
     global UR5E_XML
-    src = os.path.abspath(ur5e_path)
-    base = os.path.dirname(src)
-    text = io.open(src, encoding='utf-8').read()
-    m = re.search(r'meshdir="([^"]*)"', text)
-    mesh_dir = os.path.join(base, m.group(1)) if m else base
-    mesh_fwd = os.path.abspath(mesh_dir).replace('\\', '/')
-    text = re.sub(r'meshdir="[^"]*"', lambda _m: f'meshdir="{mesh_fwd}"', text, count=1)
-    # a suction cup that exists physically: without a collider the arm passes through shelves and
-    # every "success" under occlusion is a modelling artefact (measured: 2/4 such successes)
-    cup = ('<geom name="cup" type="cylinder" size="0.028 0.012" pos="0 0.1 0" '
-           'rgba="0.15 0.15 0.15 1" mass="0.05" contype="1" conaffinity="1"/>')
-    if 'name="cup"' not in text:
-        text = text.replace('<body name="wrist_3_link" pos="0 0 0.1">',
-                            '<body name="wrist_3_link" pos="0 0 0.1">' + cup, 1)
-        if 'name="cup"' not in text:   # fallback: first wrist_3_link body tag found
-            m = re.search(r'<body name="wrist_3_link"[^>]*>', text)
-            if m:
-                text = text[:m.end()] + cup + text[m.end():]
-    cached = os.path.join(base, '_ur5e_abs_meshdir.xml')
-    io.open(cached, 'w', encoding='utf-8').write(text)
-    UR5E_XML = cached.replace('\\', '/')
+    src = Path(ur5e_path).resolve()
+    root = ET.parse(src).getroot()
+    compiler = root.find('compiler')
+    wrist = root.find(".//body[@name='wrist_3_link']")
+    if compiler is None or wrist is None:
+        raise ValueError('expected Menagerie UR5e with a compiler and wrist_3_link')
+    compiler.set('meshdir', (src.parent / compiler.get('meshdir', '')).resolve().as_posix())
+    # The mounting site is at +100 mm along local Y. Align the cup cylinder
+    # with the same axis so its flat face sits 24 mm in front of the flange.
+    if wrist.find("geom[@name='cup']") is None:
+        cup = ET.Element('geom', name='cup', type='cylinder', size='0.028 0.012',
+                         pos='0 0.112 0', quat='-1 1 0 0', rgba='0.15 0.15 0.15 1',
+                         mass='0.05', contype='1', conaffinity='1')
+        wrist.insert(0, cup)
+    UR5E_XML = ''.join(ET.tostring(node, encoding='unicode') for node in root)
 
 
 @dataclass
@@ -61,7 +44,8 @@ class PickSpec:
     box_size: float = 0.04
     lift_height: float = 0.12
     settle_steps: int = 120
-    side_approach: bool = True   # level 5 only: whether the planner knows about the shelf roof
+    side_approach: bool = True   # plan with ray and IK checks, or use a fixed top approach
+    standoff_m: float = 0.0   # positive tool height bias for negative controls
 
 
 LEVELS = {
@@ -76,6 +60,8 @@ LEVELS = {
 
 
 def _scene_xml(spec: PickSpec, rng) -> tuple[str, dict]:
+    if UR5E_XML is None:
+        raise ValueError('call configure(path_to_ur5e_xml) before running a pick')
     axes = LEVELS[spec.level]
     bx = spec.box_xy[0] + rng.uniform(-axes['xy'], axes['xy'])
     by = spec.box_xy[1] + rng.uniform(-axes['xy'], axes['xy'])
@@ -92,21 +78,28 @@ def _scene_xml(spec: PickSpec, rng) -> tuple[str, dict]:
         roof_z = 0.02 + 2 * half + 0.05
         roof_cx = bx - 0.09
         roof_geom = (f'<geom name="shelf_roof" type="box" size="0.10 0.12 0.008" '
-                     f'pos="{roof_cx:.4f} {by:.4f} {roof_z:.4f}" rgba="0.35 0.35 0.35 1"/>')
+                     f'pos="{roof_cx:.4f} {by:.4f} {roof_z:.4f}" rgba="0.85 0.49 0.13 1"/>')
     xml = f"""<mujoco>
-  <include file="{UR5E_XML}"/>
+  {UR5E_XML}
   <option timestep="0.002"/>
   <visual><global offwidth="640" offheight="480"/></visual>
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.05 0.10 0.16" rgb2="0.18 0.26 0.36"
+             width="128" height="128"/>
+  </asset>
   <worldbody>
     <light name="sun" pos="0.4 0 1.6" dir="0 0 -1" diffuse="{light:.3f} {light:.3f} {light:.3f}"/>
-    <geom name="table" type="box" size="0.45 0.35 0.02" pos="0.35 0 0.0" rgba="0.55 0.55 0.55 1"/>
+    <geom name="table" type="box" size="0.45 0.35 0.02" pos="0.35 0 0.0" rgba="0.30 0.39 0.47 1"/>
     {roof_geom}
     <body name="box" pos="{bx:.4f} {by:.4f} {0.02 + half:.4f}" euler="0 0 {yaw:.4f}">
       <freejoint name="box_free"/>
-      <geom name="box_geom" type="box" size="{half:.4f} {half:.4f} {half:.4f}" rgba="0.85 0.15 0.15 1"
+      <geom name="box_geom" type="box" size="{half:.4f} {half:.4f} {half:.4f}" rgba="0.06 0.68 0.72 1"
             mass="0.25" friction="1.2 0.05 0.001"/>
     </body>
   </worldbody>
+  <equality>
+    <weld name="suction" body1="wrist_3_link" body2="box" active="false" solref="0.005 1"/>
+  </equality>
 </mujoco>"""
     meta = {'box_pos': [bx, by, 0.02 + half], 'size': half, 'yaw': yaw, 'light': light,
             'level': spec.level, 'seed': spec.seed, 'roof': bool(axes.get('roof')),
@@ -129,7 +122,7 @@ def _rot_from_dir(direction: np.ndarray) -> np.ndarray:
     d = _unit(direction)
     z = d
     up = np.array([0.0, 1.0, 0.0]) if abs(float(z[2])) > 0.95 else np.array([0.0, 0.0, 1.0])
-    x = np.cross(up, z)
+    x = np.cross(z, up)
     x = x / (np.linalg.norm(x) + 1e-12)
     y = np.cross(z, x)
     return np.column_stack([x, y, z])
@@ -198,8 +191,6 @@ def plan_approach(model, data, site_id, box_center, size, arm_dofs, arm_qpos,
 
 
 def _pose_err(model, data, site_id: int, target_pos: np.ndarray, target_mat: np.ndarray):
-    import mujoco
-
     pos = np.array(data.site_xpos[site_id], dtype=float)
     mat = np.array(data.site_xmat[site_id], dtype=float).reshape(3, 3)
     e_pos = target_pos - pos
@@ -221,9 +212,31 @@ def _ik_step(model, data, site_id: int, target_pos, target_mat, arm_dofs, dampin
     return dq, float(np.linalg.norm(err))
 
 
-def run_pick(spec: PickSpec, max_steps: int = 4000) -> dict:
+def stable_lift(heights, target):
+    """All hold samples must be within 5 mm of the target with <= 3 mm variation."""
+    return bool(len(heights) >= 2 and np.isfinite(heights).all()
+                and min(heights) >= target - 0.005 and max(heights) <= target + 0.005
+                and max(heights) - min(heights) <= 0.003)
+
+
+def _weld_at_contact(model, data):
+    """Lock the measured relative transform. The box stays a simulated free body."""
     import mujoco
 
+    wrist, box = data.body('wrist_3_link'), data.body('box')
+    rotation = wrist.xmat.reshape(3, 3).T
+    eq = model.equality('suction').id
+    model.eq_data[eq, 3:6] = rotation @ (box.xpos - wrist.xpos)
+    relrot = rotation @ box.xmat.reshape(3, 3)
+    mujoco.mju_mat2Quat(model.eq_data[eq, 6:10], relrot.ravel())
+    data.eq_active[eq] = 1
+
+
+def run_pick(spec: PickSpec, max_steps: int = 4000, *, observe=None) -> dict:
+    import mujoco
+
+    if spec.lift_height <= 0.005 or spec.settle_steps < 2:
+        raise ValueError('require a lift above 5 mm and at least two hold samples')
     rng = __import__('random').Random(spec.seed)
     xml, meta = _scene_xml(spec, rng)
     model = mujoco.MjModel.from_xml_string(xml)
@@ -234,7 +247,6 @@ def run_pick(spec: PickSpec, max_steps: int = 4000) -> dict:
     site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, 'attachment_site')
     box_joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, 'box_free')
     box_qadr = model.jnt_qposadr[box_joint]
-    box_dofadr = model.jnt_dofadr[box_joint]
 
     # arm joints are the first six hinge joints of the UR5e (free joint of the box excluded)
     joint_names = [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, j) for j in range(model.njnt)]
@@ -245,89 +257,119 @@ def run_pick(spec: PickSpec, max_steps: int = 4000) -> dict:
     target_mat = np.array([[1.0, 0, 0], [0, -1.0, 0], [0, 0, -1.0]])   # cup pointing down
     box_center = np.array(meta['box_pos'], dtype=float)
     approach = box_center + np.array([0, 0, 0.12])
-    contact = box_center + np.array([0, 0, meta['size'] + 0.004])
-
-    attached = False
-    phase = 'approach'
+    ids = {name: model.geom(name).id for name in ('cup', 'box_geom')}
+    roof = model.geom('shelf_roof').id if meta['roof'] else -1
+    initial_z = float(data.qpos[box_qadr + 2])
+    phase, reason = 'approach', 'timeout'
     steps = 0
+    first_contact = shelf_contact = None
+    attached = False
     ik_res = None
+    max_dq = 2.5 * model.opt.timestep
+    hold = []
+    top = box_center + [0, 0, meta['size']]
 
-    # real UR5e joints are limited to ~2-3 rad/s; without this the IK "teleports" the arm and the
-    # cycle time becomes physically meaningless (it measured 0.35 s before this clamp existed)
-    vmax = 2.5
-    max_dq = vmax * model.opt.timestep
+    def advance(pos, rot):
+        nonlocal steps, shelf_contact, ik_res, first_contact
+        waypoint = pos
+        if phase == 'descend':
+            delta = pos - data.site_xpos[site_id]
+            waypoint = data.site_xpos[site_id] + delta * min(1., 0.0006 / max(np.linalg.norm(delta), 1e-12))
+        dq, _ = _ik_step(model, data, site_id, waypoint, rot, arm_dofs)
+        lo, hi = model.jnt_range[arm_joints].T
+        q = np.clip(data.qpos[arm_qpos] + np.clip(dq, -max_dq, max_dq), lo, hi)
+        data.qpos[arm_qpos] = data.ctrl[:6] = q
+        data.qvel[arm_dofs] = 0
+        mujoco.mj_step(model, data)
+        mujoco.mj_forward(model, data)  # contacts and site pose at the same state
+        steps += 1
+        ik_res = float(np.linalg.norm(data.site_xpos[site_id] - pos))
+        touching = False
+        for c in data.contact:
+            if c.dist > 0:
+                continue
+            pair = {int(c.geom1), int(c.geom2)}
+            if roof in pair and shelf_contact is None:
+                shelf_contact = steps
+            if pair == {ids['cup'], ids['box_geom']}:
+                touching = True
+                if first_contact is None:
+                    first_contact = steps
+        if observe:
+            observe(model, data, phase, steps)
+        return touching
 
-    def drive_to(pos, steps_budget=3000, tol=0.008, rot=None):
-        nonlocal steps, ik_res
-        target = target_mat if rot is None else rot
-        for _ in range(steps_budget):
-            dq, err = _ik_step(model, data, site_id, pos, target, arm_dofs)
-            ik_res = err
-            for k, dof in enumerate(arm_dofs):
-                q = data.qpos[arm_qpos[k]] + float(np.clip(dq[k], -max_dq, max_dq))
-                lo, hi = model.jnt_range[arm_joints[k]]
-                data.qpos[arm_qpos[k]] = float(np.clip(q, lo, hi))
-                data.ctrl[k] = data.qpos[arm_qpos[k]]
-            mujoco.mj_step(model, data)
-            steps += 1
-            if err < tol:
+    def move(pos, rot, tolerance):
+        nonlocal reason
+        while steps < max_steps:
+            touching = advance(pos, rot)
+            if shelf_contact is not None:
+                reason = 'shelf_contact'
+                break
+            if phase == 'descend' and touching:
                 return True
+            if ik_res < tolerance and np.linalg.norm(_pose_err(model, data, site_id, pos, rot)[3:]) < 0.01:
+                if phase != 'descend':
+                    return True
+                reason = 'no_contact'
+                break
         return False
 
-    plan = {'label': 'fixed'}
+    plan = {'label': 'fixed', 'rotation': target_mat, 'approach': approach}
     if spec.side_approach:
-        box_body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, 'box')
         plan = plan_approach(model, data, site_id, box_center, meta['size'], arm_dofs, arm_qpos,
-                             exclude_body=box_body)
-        if plan['approach'] is None:
-            ok = False
-        else:
-            rot = plan['rotation']
-            phase = 'approach:' + plan['label']
-            ok = drive_to(plan['approach'], tol=0.01, rot=rot)
-            if ok:
-                phase = 'descend'
-                contact2 = np.array(box_center) + np.array([0, 0, meta['size'] + 0.004]) \
-                    - plan['direction'] * 0.004
-                ok = drive_to(contact2, tol=0.006, rot=rot)
-    else:
-        ok = drive_to(approach)
-        if ok:
-            phase = 'descend'
-            ok = drive_to(contact, tol=0.006)
-    if ok:
-        phase = 'attach'
-        cup = np.array(data.site_xpos[site_id], dtype=float)
-        attached = float(np.linalg.norm(cup - np.array(data.site_xpos[site_id]))) >= 0.0  # contact reached
-        phase = 'lift'
+                             exclude_body=model.body('box').id)
 
-    lift_target = contact + np.array([0, 0, spec.lift_height])
-    if attached:
-        lifted = 0.0
-        for _ in range(spec.settle_steps):
-            dq, err = _ik_step(model, data, site_id, lift_target, target_mat, arm_dofs)
-            for k, dof in enumerate(arm_dofs):
-                data.qpos[arm_qpos[k]] += float(np.clip(dq[k], -max_dq, max_dq))
-                data.ctrl[k] = data.qpos[arm_qpos[k]]
-            if attached:
-                # kinematic suction: the box rides with the cup
-                data.qpos[box_qadr:box_qadr + 3] = data.site_xpos[site_id] + np.array([0, 0, -0.0])
-                data.qpos[box_qadr + 3:box_qadr + 7] = np.array([1.0, 0, 0, 0])
-                data.qvel[box_dofadr:box_dofadr + 6] = 0.0
-            mujoco.mj_step(model, data)
-            steps += 1
-            lifted = float(data.site_xpos[site_id][2] - contact[2])
+    # The flange is 24 mm above the cup face. Leave a small preload for contact.
+    contact = top + [0, 0, 0.0235 + spec.standoff_m]
+    if plan['approach'] is None:
+        reason = 'no_path'
+    elif move(plan['approach'], plan['rotation'], 0.006):
+        phase = 'descend'
+        if move(contact, target_mat, 0.0002):
+            # Require top-face alignment as well as an active contact with THIS box.
+            delta = data.site_xpos[site_id] - data.body('box').xpos
+            aligned = (np.linalg.norm(delta[:2]) < meta['size'] - 0.028 and
+                       abs(delta[2] - meta['size'] - 0.024) < 0.003 and
+                       data.site_xmat[site_id][8] < -0.999)
+            if not aligned:
+                reason = 'off_center'
+            else:
+                _weld_at_contact(model, data)
+                attached = True
+                phase = 'lift'
+                start = data.site_xpos[site_id].copy()
+                # Ramp the commanded lift at 0.30 m/s, then record a hold window.
+                lift_steps = math.ceil(spec.lift_height / (0.30 * model.opt.timestep))
+                for i in range(1, lift_steps + spec.settle_steps + 1):
+                    if steps >= max_steps:
+                        break
+                    if i > lift_steps:
+                        phase = 'hold'
+                    goal = start + [0, 0, spec.lift_height * min(1.0, i / lift_steps)]
+                    advance(goal, target_mat)
+                    if shelf_contact is not None:
+                        reason = 'shelf_contact'
+                        break
+                    if phase == 'hold':
+                        hold.append(float(data.qpos[box_qadr + 2]) - initial_z)
+                else:
+                    reason = 'ok' if stable_lift(hold, spec.lift_height) else 'unstable_lift'
 
     box_z = float(data.qpos[box_qadr + 2])
-    success = bool(attached and box_z > box_center[2] + 0.5 * spec.lift_height)
+    success = reason == 'ok'
     return {
+        'reason': reason, 'cup_contact_step': first_contact, 'shelf_contact_step': shelf_contact,
+        'weld_activated': attached, 'hold_samples': len(hold),
+        'min_hold_m': round(min(hold), 5) if hold else None,
+        'max_hold_m': round(max(hold), 5) if hold else None,
         'seed': spec.seed, 'level': spec.level, 'success': success, 'phase': phase,
         'steps': steps, 'sim_seconds': round(steps * model.opt.timestep, 3),
-        'lift_m': round(box_z - meta['box_pos'][2], 4),
+        'lift_m': round(box_z - initial_z, 4),
         'ik_residual_m': None if ik_res is None else round(ik_res, 4),
         'plan': {'label': plan.get('label'),
                  'residual': None if plan.get('residual') is None else round(float(plan['residual']), 4),
-                 'log': plan.get('log', [])[:6]},
+                 'log': plan.get('log', [])},
         'meta': meta,
     }
 
@@ -344,7 +386,8 @@ def summarise(rows: list[dict]) -> str:
         ok = sum(1 for r in sub if r['success'])
         cyc = np.mean([r['sim_seconds'] for r in sub])
         res = [r['ik_residual_m'] for r in sub if r['ik_residual_m'] is not None]
-        lines.append(f'| L{level} | {ok}/{len(sub)} | {cyc:.2f} | {np.mean(res) * 1e3:.1f} |')
+        residual = f'{np.mean(res) * 1e3:.1f}' if res else 'n/a'
+        lines.append(f'| L{level} | {ok}/{len(sub)} | {cyc:.2f} | {residual} |')
     return '\n'.join(lines)
 
 

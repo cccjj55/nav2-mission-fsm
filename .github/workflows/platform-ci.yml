@@ -9,6 +9,13 @@ jobs:
       MUJOCO_GL: egl
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch only the UR5e fixture
+        uses: actions/checkout@v4
+        with:
+          repository: google-deepmind/mujoco_menagerie
+          ref: c78175e250ba36b0c131b8886bdce64eb77bb22a
+          sparse-checkout: universal_robots_ur5e
+          path: build/menagerie
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -16,7 +23,10 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libegl1 libgl1
-          pip install mujoco numpy pillow pytest
+          pip install mujoco==4.0.1 numpy pillow pytest
       - name: Checks
         working-directory: warehouse_amr_platform
-        run: PYTHONPATH=. python -m pytest tests -q
+        run: |
+          export UR5E_XML="$GITHUB_WORKSPACE/build/menagerie/universal_robots_ur5e/ur5e.xml"
+          test -f "$UR5E_XML"
+          PYTHONPATH=. python -m pytest tests -q

@@ -1,6 +1,6 @@
 """Pick task tests. They need a UR5e MJCF; set UR5E_XML to run them, otherwise they skip.
 
-    export UR5E_XML=/path/to/universal_robots_ur5e/ur5e.xml   (MuJoCo Menagerie, Apache-2.0)
+    export UR5E_XML=/path/to/universal_robots_ur5e/ur5e.xml   (MuJoCo Menagerie)
 """
 from __future__ import annotations
 
@@ -24,7 +24,10 @@ def _configure():
 @needs_asset
 def test_clean_pick_succeeds():
     r = pick_task.run_pick(pick_task.PickSpec(seed=0, level=0))
-    assert r['success'], r
+    assert r['success'] and r['weld_activated'], r
+    assert r['cup_contact_step'] and r['shelf_contact_step'] is None
+    assert r['hold_samples'] == 120 and r['min_hold_m'] >= 0.115
+    assert r['max_hold_m'] - r['min_hold_m'] <= 0.003
     assert r['ik_residual_m'] < 0.01, r
 
 
@@ -76,3 +79,39 @@ def test_shelf_roof_costs_either_success_or_time():
     flat_time = sum(r['sim_seconds'] for r in flat) / len(flat)
     roof_time = sum(r['sim_seconds'] for r in roof) / len(roof)
     assert (roof_ok < flat_ok) or (roof_time > flat_time * 1.5), (flat_ok, roof_ok, flat_time, roof_time)
+
+
+@needs_asset
+def test_reaching_an_empty_pose_does_not_attach_the_box():
+    r = pick_task.run_pick(pick_task.PickSpec(standoff_m=0.012))
+    assert r['ik_residual_m'] < 0.001
+    assert r['reason'] == 'no_contact' and r['cup_contact_step'] is None
+    assert not r['weld_activated'] and not r['success']
+    assert abs(r['lift_m']) < 0.001
+
+
+@needs_asset
+def test_shelf_strike_stops_execution():
+    r = pick_task.run_pick(pick_task.PickSpec(level=5, side_approach=False))
+    assert r['reason'] == 'shelf_contact' and r['shelf_contact_step'] == r['steps']
+    assert not r['weld_activated'] and not r['success']
+
+
+@needs_asset
+def test_interrupted_lift_cannot_pass():
+    spec = pick_task.PickSpec()
+    completed = pick_task.run_pick(spec)
+    r = pick_task.run_pick(spec, max_steps=completed['steps'] - 1)
+    assert r['weld_activated'] and r['lift_m'] > 0.06
+    assert not r['success'] and r['reason'] == 'timeout'
+
+
+@pytest.mark.parametrize('heights', [
+    [], [0.12], [0.121, 0.116], [0.12, 0.10], [0.12, float('nan')], [0.15, 0.15],
+])
+def test_reject_unstable_missing_or_out_of_band_hold(heights):
+    assert not pick_task.stable_lift(heights, 0.12)
+
+
+def test_accept_stable_hold():
+    assert pick_task.stable_lift([0.118, 0.119, 0.120], 0.12)

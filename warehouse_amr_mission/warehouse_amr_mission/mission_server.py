@@ -79,6 +79,7 @@ class MissionServer(Node):
         self._results: List[MissionResult] = []
         self._pick_deadline: Optional[float] = None
         self._goal_handle = None
+        self._active_goal = None
 
         self._machine = MissionMachine(
             max_nav_retries=int(self.get_parameter('max_nav_retries').value),
@@ -149,12 +150,19 @@ class MissionServer(Node):
         if current is State.PICKING:
             self._pick_deadline = self.now_s() + self.pick_duration_s
         elif current in NAV_STATES:
+            if event is Event.TIMEOUT:
+                self._retire_goal()
             self._dispatch()
         elif current in TERMINAL_STATES:
+            self._retire_goal()
             self._finish(current)
 
     # ---------------------------------------------------------------- dispatch
     def _dispatch(self) -> None:
+        # A pending acknowledgement is already an in-flight request. The
+        # watchdog may tick several times before Nav2 gives us a handle.
+        if self._active_goal is not None:
+            return
         state = self._machine.state
         if state not in NAV_STATES or self._machine.mission is None:
             return
@@ -168,25 +176,72 @@ class MissionServer(Node):
 
         self._machine.mark_goal_sent()
         self.get_logger().info(f'goal -> {state.value} ({pose[0]:.2f}, {pose[1]:.2f})')
-        self._client.send_goal_async(goal, feedback_callback=self._on_feedback).add_done_callback(
-            self._on_goal_response)
+        token = self._active_goal = object()
+        try:
+            pending = self._client.send_goal_async(
+                goal, feedback_callback=lambda msg: self._on_feedback(token, msg))
+        except Exception as exc:
+            self._goal_error(token, exc)
+            return
+        pending.add_done_callback(lambda future: self._on_goal_response(token, future))
 
-    def _on_feedback(self, feedback_msg) -> None:
+    def _cancel(self, handle) -> None:
+        try:
+            handle.cancel_goal_async()
+        except Exception as exc:
+            self.get_logger().warn(f'could not request goal cancellation: {exc}')
+
+    def _retire_goal(self) -> None:
+        handle = self._goal_handle
+        self._active_goal = self._goal_handle = None
+        if handle is not None:
+            self._cancel(handle)
+
+    def _goal_error(self, token, exc) -> None:
+        if token is self._active_goal:
+            self.get_logger().warn(f'navigation action failed: {exc}')
+            self._retire_goal()
+            self._apply(Event.NAV_FAIL)
+
+    def _on_feedback(self, token, feedback_msg) -> None:
+        if token is not self._active_goal:
+            return
         feedback = feedback_msg.feedback
         self.get_logger().debug(
             f'distance remaining: {feedback.distance_remaining:.2f} m')
 
-    def _on_goal_response(self, future) -> None:
-        handle = future.result()
+    def _on_goal_response(self, token, future) -> None:
+        try:
+            handle = future.result()
+        except Exception as exc:
+            self._goal_error(token, exc)
+            return
+        if token is not self._active_goal:
+            if handle is not None and handle.accepted:
+                self._cancel(handle)
+            return
         if handle is None or not handle.accepted:
+            self._active_goal = None
             self.get_logger().warn('goal rejected by navigator')
             self._apply(Event.NAV_FAIL)
             return
         self._goal_handle = handle
-        handle.get_result_async().add_done_callback(self._on_nav_result)
+        try:
+            pending = handle.get_result_async()
+        except Exception as exc:
+            self._goal_error(token, exc)
+            return
+        pending.add_done_callback(lambda future: self._on_nav_result(token, future))
 
-    def _on_nav_result(self, future) -> None:
-        wrapped = future.result()
+    def _on_nav_result(self, token, future) -> None:
+        if token is not self._active_goal:
+            return
+        try:
+            wrapped = future.result()
+        except Exception as exc:
+            self._goal_error(token, exc)
+            return
+        self._active_goal = self._goal_handle = None
         status = wrapped.status if wrapped is not None else GoalStatus.STATUS_ABORTED
         if status == GoalStatus.STATUS_SUCCEEDED:
             self._apply(Event.NAV_OK)
@@ -237,7 +292,7 @@ class MissionServer(Node):
         self._machine.reset(now=self.now_s())
         self._machine.mission = mission
         self._pick_deadline = None
-        self._goal_handle = None
+        self._retire_goal()
         self.get_logger().info(f'assign mission {mission.mission_id}')
         self._apply(Event.ASSIGN)
 
@@ -280,6 +335,7 @@ class MissionServer(Node):
         self.get_logger().info('session summary: ' + json.dumps(summary, ensure_ascii=False))
 
     def shutdown(self) -> None:
+        self._retire_goal()
         self._log_summary()
         if self._recorder is not None:
             self._recorder.close()
