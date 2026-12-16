@@ -17,6 +17,7 @@ import json
 import math
 import random
 import sys
+from functools import partial
 from typing import Optional
 
 import rclpy
@@ -111,19 +112,38 @@ class BenchGoals(Node):
         self._goal_started = self.now_s()
         self._active = True
         self._goal_handle = None
-        self._client.send_goal_async(goal).add_done_callback(self._on_goal_response)
+        self._client.send_goal_async(goal).add_done_callback(
+            partial(self._on_goal_response, self._index))
 
-    def _on_goal_response(self, future) -> None:
-        handle = future.result()
+    def _on_goal_response(self, index: int, future) -> None:
+        current = self._active and index == self._index
+        try:
+            handle = future.result()
+        except Exception as exc:
+            if current:
+                self.get_logger().warn(f'goal {index} response failed: {exc}')
+                self._record('aborted', note='goal_response_error')
+            return
+        if not current:
+            if handle is not None and handle.accepted:
+                handle.cancel_goal_async()
+            return
         if handle is None or not handle.accepted:
             self.get_logger().warn(f'goal {self._index} rejected')
             self._record('aborted', note='goal_rejected')
             return
         self._goal_handle = handle
-        handle.get_result_async().add_done_callback(self._on_result)
+        handle.get_result_async().add_done_callback(partial(self._on_result, index))
 
-    def _on_result(self, future) -> None:
-        wrapped = future.result()
+    def _on_result(self, index: int, future) -> None:
+        if not self._active or index != self._index:
+            return
+        try:
+            wrapped = future.result()
+        except Exception as exc:
+            self.get_logger().warn(f'goal {index} result failed: {exc}')
+            self._record('aborted', note='goal_result_error')
+            return
         status = wrapped.status if wrapped is not None else GoalStatus.STATUS_ABORTED
         if status == GoalStatus.STATUS_SUCCEEDED:
             self._record('succeeded')
