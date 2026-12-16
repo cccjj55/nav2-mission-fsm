@@ -1,6 +1,12 @@
 # Warehouse AMR missions with ROS 2 and Nav2
 
-A ROS 2 Humble mission server sends a mobile robot to pickup and delivery waypoints in Gazebo. It handles retries, timeouts and late Nav2 responses. Two independent simulators test UR5e picking in MuJoCo and measure fleet traffic in a synthetic warehouse.
+A ROS 2 Humble mission server sends a mobile robot to pickup and delivery waypoints in Gazebo. It handles retries, timeouts and late Nav2 responses.
+
+### What you can verify
+
+- **Nav2 mission control:** [Five mocked lifecycle tests](warehouse_amr_mission/test/test_goal_lifecycle.py) cover asynchronous goal handling, including late replies and cancellation. There is no committed measured Nav2 goal benchmark.
+- **Synthetic fleet traffic:** the [fleet study](docs/PROJECT_BRIEF_fleet.md) measures completed routes and waiting across 30 cases (five fleet sizes, six seeds). No recovery event occurred in this sweep.
+- **UR5e picking:** the [MuJoCo replay](docs/img/pick_replay.gif) compares stable lift, missed contact and shelf collision. It is a separate simulation, not an integrated arm-and-mobile demo or a hardware trial.
 
 In the **MuJoCo pick regression**, the box rose **119.6 mm** on a 120 mm command. With a 12 mm tool offset, the arm reached the commanded pose within 0.1 mm but missed the box. The contact check rejected the pick.
 
